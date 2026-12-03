@@ -34,6 +34,16 @@ class LensButton(context: Context) : View(context) {
     private var active = false
     private var t = 0f // 0 idle .. 1 in use (animated)
     private var animator: ValueAnimator? = null
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0xffe8b04a.toInt() }
+
+    /** X17U: this lens is locked (every stream from it, no automatic switching): an amber ring. */
+    var locked = false
+        set(value) {
+            if (field == value) return
+            field = value
+            contentDescription = "$mm 毫米" + (if (active) "，使用中" else "") + if (value) "，已锁定" else ""
+            invalidate()
+        }
 
     init {
         isClickable = true
@@ -63,6 +73,10 @@ class LensButton(context: Context) : View(context) {
         val r = min(width, height) / 2f * (0.86f + 0.14f * t)
         disc.color = mix(0x80151515.toInt(), 0xf2e6e4dc.toInt(), t)
         canvas.drawCircle(cx, cy, r, disc)
+        if (locked) {
+            ring.strokeWidth = 2f * density
+            canvas.drawCircle(cx, cy, min(width, height) / 2f - ring.strokeWidth / 2, ring)
+        }
         val ink = mix(0xfff2f0ea.toInt(), 0xff1c1c1a.toInt(), t)
         number.color = ink
         unit.color = ink

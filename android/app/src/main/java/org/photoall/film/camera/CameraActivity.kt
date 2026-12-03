@@ -514,6 +514,8 @@ class CameraActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // X17U: the lens locked last time (kept across launches)
+        X17u.pinned = getSharedPreferences("x17u", MODE_PRIVATE).getString("pinned", null)
         // adb: "am start ... --ei skin 2" picks a camera style (to look at each on a phone)
         // used once: the task keeps its first intent, and a rebuild (after a theme change) must not apply it again
         if (savedInstanceState == null) intent.getIntExtra("skin", -1).takeIf { it >= 1 }?.let {
@@ -806,7 +808,7 @@ class CameraActivity : ComponentActivity() {
         shutterWheel = wheel(Settings.SHUTTER, "快门")
         lookRoller = Roller(this, lLight, lMid, lDark).apply {
             contentDescription = "胶卷滚轮：左右滚动换片，点按换类别，长按在取景框里挑选"
-            onStep = { s -> stepLook(s) }
+            onStep = { s -> if (store.flag(Settings.SWIPE_PRESETS)) stepPreset(s) else stepLook(s) }
             onTap = {
                 lookPage = (lookPage + 1) % 3
                 haptics.play(Haptics.Event.SEGMENT)
@@ -956,6 +958,9 @@ class CameraActivity : ComponentActivity() {
         // The last run ended badly: its report first, before the GPU engine and the camera
         // start (a phone that crashes in either would never show it otherwise), and with safe
         // settings already applied when the crashes repeat. The heavy start waits for the report.
+        // X17U: a preset for every film with its recommended paper, once
+        runCatching { Presets.seedBuiltins(this, FilmEngine.filmStocks, FilmEngine.papers) }
+            .onFailure { android.util.Log.w(X17u.TAG, "built-in presets", it) }
         val report = org.photoall.film.CrashReport.pending(this)
         org.photoall.film.CrashReport.onRecovered = { thread, _ -> onThreadRecovered(thread) }
         if (report != null) showCrashReport(report) { startEngineAndCamera() } else startEngineAndCamera()
@@ -988,11 +993,14 @@ class CameraActivity : ComponentActivity() {
         }
         engineThread.later {
             try {
+                Log.i(TAG, "engine: starting")
                 engine = FilmEngine.create(assets)
+                Log.i(TAG, "engine: ready (${engine?.deviceName})")
                 val notice = FilmEngine.notice(this)
                 runOnUiThread { status.text = "GPU：${engine?.deviceName}"; notice?.let { degraded(it) } }
                 bakeLut()
             } catch (e: Throwable) {
+                Log.e(TAG, "engine: failed to start", e)
                 runOnUiThread { degraded("胶片引擎无法启动：${e.message}") }
             }
         }
@@ -1433,7 +1441,9 @@ class CameraActivity : ComponentActivity() {
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (dragging) {
                     dragging = false
                     val dx = e.rawX - downX
-                    turnPage(if (e.actionMasked == android.view.MotionEvent.ACTION_UP && abs(dx) > dp(44)) (if (dx < 0) 1 else -1) else 0)
+                    val step = if (e.actionMasked == android.view.MotionEvent.ACTION_UP && abs(dx) > dp(44)) (if (dx < 0) 1 else -1) else 0
+                    // X17U: the swipe steps through the presets (a tap on the card still turns the page)
+                    if (step != 0 && store.flag(Settings.SWIPE_PRESETS)) swipePreset(step) else turnPage(step)
                     // the card must not take the end of a drag as a tap
                     val cancel = android.view.MotionEvent.obtain(e).apply { action = android.view.MotionEvent.ACTION_CANCEL }
                     v.onTouchEvent(cancel)
@@ -1443,6 +1453,46 @@ class CameraActivity : ComponentActivity() {
             }
             return false
         }
+    }
+
+    /**
+     * X17U: the next (1) or previous (-1) preset (工具 → 预设, in their order, round the end).
+     * False when there are none to step to.
+     */
+    private var lastPresetCreated = -1L
+
+    private fun stepPreset(step: Int): Boolean {
+        val presets = Presets.swipeable(this)
+        if (presets.isEmpty()) {
+            haptics.play(Haptics.Event.LIMIT)
+            android.util.Log.i(X17u.TAG, "preset step $step: none saved")
+            android.widget.Toast.makeText(this, "还没有预设：在「工具 → 预设」里把喜欢的胶卷、相纸与风格存成预设，之后左右滑动即可切换", android.widget.Toast.LENGTH_LONG).show()
+            return false
+        }
+        // the one last stepped to while it still holds (two presets alike would loop otherwise)
+        val here = presets.indexOfFirst { it.created == lastPresetCreated && Presets.matches(it, store) }
+            .takeIf { it >= 0 } ?: presets.indexOfFirst { Presets.matches(it, store) }
+        val next = if (here < 0) (if (step > 0) 0 else presets.lastIndex) else ((here + step) % presets.size + presets.size) % presets.size
+        val preset = presets[next]
+        Presets.apply(preset, store)
+        lastPresetCreated = preset.created
+        haptics.play(Haptics.Event.TICK)
+        status.text = "预设「${preset.name}」（${next + 1}/${presets.size}）"
+        android.util.Log.i(X17u.TAG, "preset step $step: ${preset.name} (${next + 1}/${presets.size})")
+        updateLabels()
+        return true
+    }
+
+    /** The card slides the way of the swipe while the preset changes under it. */
+    private fun swipePreset(step: Int) {
+        val w = recipeCard.width.toFloat()
+        cardContent.animate().translationX(-step * w * 0.5f).alpha(0f).setDuration(110)
+            .setInterpolator(android.view.animation.AccelerateInterpolator()).withEndAction {
+                stepPreset(step)
+                cardContent.translationX = step * w * 0.35f
+                cardContent.animate().translationX(0f).alpha(1f).setDuration(220)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+            }.start()
     }
 
     /** The next (1) or previous (-1) page slides in; 0 springs the card back. */
@@ -1746,10 +1796,34 @@ class CameraActivity : ComponentActivity() {
         pendingPick = Runnable { pendingPick = null; applyPick(page, index) }.also { main.postDelayed(it, 160) }
     }
 
+    private var lastFilmTap = -1
+    private var lastFilmTapAt = 0L
+
     private fun commitPick(index: Int) {
         pendingPick?.let { main.removeCallbacks(it) }
         pendingPick = null
+        // X17U: the same film tapped twice: back to that film's defaults
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lookPage == 0 && index > 0 && index == lastFilmTap && now - lastFilmTapAt < 400) {
+            lastFilmTap = -1
+            resetFilm(index - 1)
+            return
+        }
+        if (lookPage == 0) { lastFilmTap = index; lastFilmTapAt = now }
         applyPick(lookPage, index)
+    }
+
+    /** X17U: film [i] as it comes: on, its default paper, the development parameters at their defaults. */
+    private fun resetFilm(i: Int) {
+        val film = FilmEngine.filmStocks.getOrNull(i) ?: return
+        if (store["film"] != i.toFloat()) store["film"] = i.toFloat()
+        if (!store.flag(Settings.FILM_ON)) store[Settings.FILM_ON] = 1f
+        Presets.applyDefaultPaper(store, film, FilmEngine.papers)
+        Presets.resetDevelop(store)
+        haptics.play(Haptics.Event.LOCKED)
+        status.text = "已恢复 ${CanisterView.displayName(film)} 的默认"
+        android.widget.Toast.makeText(this, "已恢复 ${CanisterView.displayName(film)} 的默认：推荐相纸、冲洗参数默认", android.widget.Toast.LENGTH_SHORT).show()
+        updateLabels()
     }
 
     /** Item [index] of the picker for [page] (0 is always "none": straight out, scan, no LUT). */
@@ -1757,7 +1831,12 @@ class CameraActivity : ComponentActivity() {
         coach?.event("pick")
         fun set(key: String, value: Float) { if (store[key] != value) store[key] = value }
         when (page) {
-            0 -> if (index == 0) set(Settings.FILM_ON, 0f) else { set("film", (index - 1).toFloat()); set(Settings.FILM_ON, 1f) }
+            0 -> if (index == 0) set(Settings.FILM_ON, 0f) else {
+                val changed = store["film"] != (index - 1).toFloat()
+                set("film", (index - 1).toFloat()); set(Settings.FILM_ON, 1f)
+                // X17U: a film comes with its own paper (the one its notes recommend)
+                if (changed) Presets.applyDefaultPaper(store, FilmEngine.filmStocks[index - 1], FilmEngine.papers)
+            }
             1 -> if (index == 0) set(Settings.PRINT_ON, 0f) else { set("paper", (index - 1).toFloat()); set(Settings.PRINT_ON, 1f) }
             else -> if (index == 0) set(Settings.LUT_ON, 0f) else if (!store.flag(Settings.LUT_ON) || chosenLut() != index) pickLut(index)
         }
@@ -2039,6 +2118,17 @@ class CameraActivity : ComponentActivity() {
     /** The tour waits for the phone to be turned: the rotate offer stays out. */
     private var coachTurn = false
 
+    /** X17U: the orientation offered, taken without a tap (still held after the wait). */
+    private val autoRotate = Runnable {
+        if (isFinishing || isDestroyed || pickerOpen) return@Runnable
+        val held = when (orientationHeld) {
+            270 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (held == offeredOrientation && held != currentOrientation()) rotateTo(held)
+    }
+
     private fun startOrientationWatch() {
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
@@ -2064,6 +2154,12 @@ class CameraActivity : ComponentActivity() {
                     return
                 }
                 offeredOrientation = wanted
+                // X17U: turned over by itself once the phone has stayed so a moment
+                if (store.flag(Settings.AUTO_ROTATE) && !coachTurn) {
+                    main.removeCallbacks(autoRotate)
+                    main.postDelayed(autoRotate, 600)
+                    return
+                }
                 rotateButton.label = if (wanted == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) "竖屏" else "横屏"
                 rotateButton.toLandscape = wanted != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 // Upright for the user: undo both how the phone is held and how the UI is turned.
@@ -2829,6 +2925,7 @@ class CameraActivity : ComponentActivity() {
         }
         syncRecButton()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
+        startX17u()
         loadLatestThumbnail()
         // the first time, the tour (once the camera may run and the layout has settled)
         if (coach == null && !getSharedPreferences("coach", MODE_PRIVATE).getBoolean("camera", false) &&
@@ -2892,6 +2989,7 @@ class CameraActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        stopX17u()
         closeFlashModes()
         if (eyepiece) stopEyeMotion() // the gyroscope only while the screen is shown
         zsl?.let {
@@ -3027,11 +3125,17 @@ class CameraActivity : ComponentActivity() {
                 // The logical camera's own focal length is its 1x lens.
                 val base = equivalentMm(camera).takeIf { it > 0f } ?: continue
                 val scale = base / reference
+                // X17U: Xiaomi's optical zoom stretch (UI 3.2–4.3x is the camera's 3.4–4.3x)
+                val opt = xiaomiOptZoom(camera)
                 for (lens in physical) {
                     val mm = equivalentMm(lens)
                     if (mm <= 0f) continue
-                    val z = snapRatio(mm / base).coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
-                    options += LensOption(camera, z, snapRatio(z * scale), runCatching { Camera2CameraInfo.from(lens).cameraId }.getOrNull())
+                    // X17U: the lens's own focal length, not snapped to a printed stop (a 75 mm
+                    // telephoto, 3.27x, was snapped to 3.5x and shown as 81 mm)
+                    val exact = mm / base
+                    var z = exact.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
+                    if (opt != null && Math.abs(exact / opt.first - 1f) < 0.1f) z = opt.second
+                    options += LensOption(camera, z, (exact * scale * 100).roundToInt() / 100f, runCatching { Camera2CameraInfo.from(lens).cameraId }.getOrNull())
                 }
                 options += LensOption(camera, 1f, snapRatio(scale))
             } else {
@@ -3066,6 +3170,18 @@ class CameraActivity : ComponentActivity() {
         return unique
     }
 
+    /**
+     * X17U: Xiaomi's optical zoom stretch on a logical camera (vendor keys of the 17 Ultra):
+     * the zoom the UI shows where it starts, and the zoom ratio to ask for it. Null elsewhere.
+     */
+    private fun xiaomiOptZoom(camera: CameraInfo): Pair<Float, Float>? = runCatching {
+        val c = Camera2CameraInfo.from(camera)
+        fun key(name: String) = CameraCharacteristics.Key(name, FloatArray::class.java)
+        val ui = c.getCameraCharacteristic(key("com.xiaomi.camera.smoothTransition.optUiZoomRange")) ?: return null
+        val real = c.getCameraCharacteristic(key("com.xiaomi.camera.smoothTransition.optRealZoomRange")) ?: return null
+        if (ui.isEmpty() || real.isEmpty() || ui[0] <= 0f || real[0] <= 0f) null else ui[0] to real[0]
+    }.getOrNull()
+
     private fun CameraInfo.physicalCameraInfosOrEmpty(): Set<CameraInfo> =
         runCatching { physicalCameraInfos }.getOrDefault(emptySet())
 
@@ -3098,7 +3214,21 @@ class CameraActivity : ComponentActivity() {
      */
     private fun onMain(option: LensOption): Boolean {
         val main = provider?.let { mainCamera(lenses(it)) } ?: return true
+        // X17U: a logical camera giving RAW from whichever lens it is on: every focal length on it
+        if (option.camera === main && multiRawCapable(main)) return true
         return option.camera === main && option.physicalId == null && Math.abs(option.zoom - 1f) < 0.05f
+    }
+
+    /**
+     * X17U: the logical camera lists RAW among the multi-resolution outputs of more than one
+     * lens, so the session can take RAW from whichever lens the zoom is on (ZslCamera.multiRaw).
+     */
+    private fun multiRawCapable(info: CameraInfo?): Boolean {
+        if (info == null || !X17u.multiRaw || android.os.Build.VERSION.SDK_INT < 31) return false
+        return runCatching {
+            Camera2CameraInfo.from(info).getCameraCharacteristic(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP)
+                ?.getOutputInfo(android.graphics.ImageFormat.RAW_SENSOR)?.size ?: 0
+        }.getOrDefault(0) > 1
     }
 
     /** Lenses that refused the zero-lag RAW session on this phone (kept across launches). */
@@ -3213,7 +3343,10 @@ class CameraActivity : ComponentActivity() {
     private fun zslWanted(): Boolean {
         val flash = store[Settings.FLASH].toInt()
         if (!rawWanted() || !(flash == 0 || flash == Settings.FLASH_STEADY)) return false
-        return store.flag(Settings.HDR) || rawByCamera2()
+        // X17U: a logical camera giving RAW from every lens goes through the Camera2 session,
+        // which takes it (CameraX's RAW capture stays on the main lens)
+        return store.flag(Settings.HDR) || rawByCamera2() ||
+            (!front && provider?.let { multiRawCapable(mainCamera(lenses(it))) } == true)
     }
 
     /**
@@ -3226,7 +3359,7 @@ class CameraActivity : ComponentActivity() {
      * HDR: the lens through a zero-lag Camera2 session (RAW frames kept in memory), the
      * sensor held under the meter and the viewfinder shown as metered.
      */
-    private fun bindZsl(provider: ProcessCameraProvider, id: String, full: CameraCharacteristics, controller: FilmExposure) {
+    private fun bindZsl(provider: ProcessCameraProvider, id: String, full: CameraCharacteristics, controller: FilmExposure, buttonId: String? = null) {
         provider.unbindAll()
         camera = null
         rawCapture = true
@@ -3257,7 +3390,10 @@ class CameraActivity : ComponentActivity() {
                 degraded("这颗镜头不能连续输出 RAW，HDR+ 已自动改用普通连拍")
                 bindCamera()
             }
-        }, onDemand = !store.flag(Settings.HDR))
+        }, onDemand = !store.flag(Settings.HDR) && !X17u.forceRing,
+            // X17U: a lens locked (only a lens of this logical camera)
+            pinned = X17u.pinned?.takeIf { p -> runCatching { full.physicalCameraIds.contains(p) }.getOrDefault(false) },
+            buttonId = buttonId)
         zsl = session
         session.onLean = { main.post { if (zsl === session) degraded("这颗镜头不能同时输出预览、RAW 和测光画面，已去掉测光（直方图、高光保护暂不可用）") } }
         org.photoall.film.CrashReport.stage(this, "打开零延迟 RAW 相机 $id · ${session.rawSize} × ${session.keep} 帧")
@@ -3674,6 +3810,7 @@ class CameraActivity : ComponentActivity() {
                     }
                 }
             }
+            val zoomBefore = zsl?.zoom // X17U: which camera the zoom wants (main on its own, or 5)
             zsl?.close(wait = true) // released before any camera opens
             zsl = null
             // HDR on a lens that streams RAW: the zero-lag session instead of CameraX.
@@ -3681,9 +3818,12 @@ class CameraActivity : ComponentActivity() {
             val rawUnusable = getSharedPreferences("camera_quirks", MODE_PRIVATE).getBoolean("raw_unusable_${chars.cameraId}", false)
             if (zslWanted() && chars.cameraId !in zslBlocked && !rawUnusable) {
                 val manager = getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-                val full = manager.getCameraCharacteristics(chars.cameraId)
+                // X17U (testing): a physical lens opened on its own, as Xiaomi's Pro mode does
+                // X17U: the hidden back camera 5 (optical telephoto zoom) in place of 0
+                val openId = X17u.forceId?.takeIf { !front } ?: X17u.openId(manager, chars.cameraId, pendingZoom ?: zoomBefore ?: 1f)
+                val full = runCatching { manager.getCameraCharacteristics(openId) }.getOrElse { manager.getCameraCharacteristics(chars.cameraId) }
                 if (ZslCamera.supported(full)) {
-                    bindZsl(provider, chars.cameraId, full, controller)
+                    bindZsl(provider, openId, full, controller, chars.cameraId)
                     return@addListener
                 }
             }
@@ -3942,7 +4082,12 @@ class CameraActivity : ComponentActivity() {
         // the phone's lenses, the user's own focal lengths among them, less the ones unticked (焦段)
         options = runCatching { shownOptions(lensOptions(provider)) }.getOrElse { lensOptions(provider) }
         for (option in options) {
-            val b = LensButton(this).apply { setOnClickListener { selectLens(option) } }
+            val b = LensButton(this).apply {
+                setOnClickListener { selectLens(option) }
+                // X17U: a long press locks this lens (no automatic switching), or unlocks it
+                setOnLongClickListener { toggleLock(option) }
+                locked = X17u.pinned != null && lockIdFor(option) == X17u.pinned
+            }
             // small enough to leave the picture alone, still a fair touch target with the gaps
             lensRow.addView(b, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(3); marginEnd = dp(3) })
             lensButtons += option to b
@@ -3965,11 +4110,12 @@ class CameraActivity : ComponentActivity() {
      */
     private fun formatOf(o: LensOption, main: CameraInfo?): String {
         if (!store.flag(Settings.RAW)) return "JPEG"
-        if (o.camera !== main || o.physicalId != null || abs(o.zoom - 1f) >= 0.05f) return "JPEG"
+        val anyLens = o.camera === main && multiRawCapable(main) // X17U: RAW from every lens
+        if (!anyLens && (o.camera !== main || o.physicalId != null || abs(o.zoom - 1f) >= 0.05f)) return "JPEG"
         val id = Camera2CameraInfo.from(o.camera).cameraId
         if (getSharedPreferences("camera_quirks", MODE_PRIVATE).getBoolean("raw_unusable_$id", false)) return "JPEG"
         // bound on it now: what the camera really gives
-        val bound = zsl?.cameraId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId }
+        val bound = zsl?.uiId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId }
         if (bound == id && !lensJpeg) return if (rawCapture) "RAW" else "JPEG"
         return "RAW"
     }
@@ -3993,7 +4139,12 @@ class CameraActivity : ComponentActivity() {
         return FocalLengths.custom(this).map { mm ->
             val r = mm / referenceMm
             val base = detected.filter { it.ratio <= r * 1.001f && reachOf(it) >= r * 0.999f }.maxByOrNull { it.ratio }
-            mm to base?.let { b -> LensOption(b.camera, b.zoom * r / b.ratio, r) }
+            mm to base?.let { b ->
+                // X17U: a focal length just past the telephoto's optical end (100 at 4.30): the end
+                // itself, the lens's whole frame, rather than a few percent of crop
+                val z = b.zoom * r / b.ratio
+                LensOption(b.camera, if (b.physicalId == "4" && z > 4.30f && z < 4.6f) 4.30f else z, r)
+            }
         }
     }
 
@@ -4287,6 +4438,12 @@ class CameraActivity : ComponentActivity() {
 
     private fun selectLens(option: LensOption) {
         haptics.play(Haptics.Event.SEGMENT)
+        // X17U: while a lens is locked, another lens's button moves the lock to it
+        if (X17u.pinned != null && !front) {
+            val id = lockIdFor(option)
+            if (id != null && id != X17u.pinned) { setLock(id, option); return }
+            if (id == X17u.pinned) { zoomTo(1f); updateZoom(); return }
+        }
         markLens(option)
         // RAW from the lens itself, not the main sensor cropped: pin it (or unpin) and bind again
         // another lens than the main camera: JPEG (see lensJpeg); a change of format binds again
@@ -4306,7 +4463,9 @@ class CameraActivity : ComponentActivity() {
         lensJpeg = jpeg
         zsl?.let { session ->
             val id = Camera2CameraInfo.from(option.camera).cameraId
-            if (id == session.cameraId) {
+            // X17U: the same buttons' camera, and the same camera opened for this zoom (main or 5)
+            val cm = getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+            if (id == session.uiId && (X17u.forceId != null || X17u.openId(cm, id, option.zoom) == session.cameraId)) {
                 session.zoomTo(option.zoom)
                 updateZoom()
             } else {
@@ -4354,7 +4513,7 @@ class CameraActivity : ComponentActivity() {
         if (pickerOpen) return false
         val (z, lo, hi) = zoomNow() ?: return false
         if (hi <= lo * 1.01f) return false
-        val id = zsl?.cameraId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId } ?: return false
+        val id = zsl?.uiId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId } ?: return false
         val mine = lensButtons.map { it.first }.filter { Camera2CameraInfo.from(it.camera).cameraId == id }
         // millimetres per unit of this camera's zoom: its lenses' ratios over their zooms
         val scale = mine.firstOrNull()?.let { it.ratio / it.zoom } ?: 1f
@@ -4366,6 +4525,14 @@ class CameraActivity : ComponentActivity() {
         zoomBar.hi = minOf(hi, maxOf((mine.maxOfOrNull { it.zoom } ?: 1f) * 2f, lo * 4f))
         zoomBar.stops = mine.map { it.zoom to focalOf(it.ratio) }
         zoomBar.mmPerZoom = mmPerZoom
+        // X17U: a locked lens: from its whole frame to 4x of it (2x is the in-sensor zoom)
+        zsl?.pinned?.let { p -> lensButtons.firstOrNull { lockIdFor(it.first) == p }?.first }?.let { o ->
+            zoomBar.lo = 1f
+            zoomBar.hi = minOf(hi, 4f)
+            zoomBar.stops = listOf(1f to focalOf(o.ratio), 2f to focalOf(o.ratio * 2f))
+            zoomBar.mmPerZoom = if (referenceMm > 0f) referenceMm * o.ratio else 24f * o.ratio
+            if (zoomBar.zoom < 1f) zoomBar.zoom = 1f
+        }
         zoomBar.zoom = z
         zoomBarFrom = zoomBar.zoom
         zoomBarStop = -1
@@ -4401,14 +4568,25 @@ class CameraActivity : ComponentActivity() {
      * Done when the fingers lift (a change of format binds the camera again, about a second).
      */
     private fun settleZoomLens() {
+        // X17U: zoomed across 3.3x: the other camera (the main on its own below, 5 above)
+        zsl?.let { s ->
+            val z = s.zoom
+            val cm = getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+            if (!front && X17u.forceId == null && X17u.openId(cm, s.uiId, z) != s.cameraId) {
+                lensId = s.uiId; lensExpected = null; pendingZoom = z
+                rebindForLens()
+                return
+            }
+        }
         if (front || !store.flag(Settings.RAW)) return
         val (z, _, _) = zoomNow() ?: return
         val provider = provider ?: return
         val mainCam = mainCamera(lenses(provider)) ?: return
         val mainId = Camera2CameraInfo.from(mainCam).cameraId
-        val id = zsl?.cameraId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId } ?: return
+        val id = zsl?.uiId ?: camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId } ?: return
         if (id != mainId) return // another lens: JPEG already, by its button
-        val jpeg = z >= TELE_FROM || z <= 0.9f
+        // X17U: RAW follows the lens the zoom is on: no change of format at any zoom
+        val jpeg = !multiRawCapable(mainCam) && (z >= TELE_FROM || z <= 0.9f)
         if (jpeg == lensJpeg) return
         if (jpeg && toldLens.add("jpeg"))
             android.widget.Toast.makeText(this, "RAW 只用主摄（1 倍）拍；变焦到其他焦段拍 JPEG，由手机自己切换镜头", android.widget.Toast.LENGTH_LONG).show()
@@ -4417,6 +4595,155 @@ class CameraActivity : ComponentActivity() {
         lensId = id
         pendingZoom = z
         rebindForLens()
+    }
+
+    // ===== X17U: the zoom ring, adb control, the photo cropped to the view =====================
+
+    private var ring: X17u.Ring? = null
+    private var debugReceiver: X17u.Debug? = null
+    private val ringIdle = Runnable { endZoomBar() }
+
+    // X17U: the ring's turn gathered into steps (focal-length stops, or 1/3 EV)
+    private var ringAcc = 0f
+    private var ringHoldUntil = 0L
+
+    /** One step of the zoom ring: the ruler shows, the zoom follows, a tick at each lens. */
+    private fun onRingTurn(factor: Float) {
+        if (front || pickerOpen || isFinishing) return
+        val mode = store[Settings.RING_MODE].toInt()
+        if (mode == 0 || mode == 1) {
+            // ~16 counts a degree; the factor is 2^(counts / countsPerDoubling)
+            val counts = (Math.log(factor.toDouble()) / Math.log(2.0)).toFloat() * X17u.countsPerDoubling
+            // turned back: what was left of the other way does not hold the first step up
+            if (counts * ringAcc < 0f) ringAcc = 0f
+            ringAcc += counts
+            val step = store[Settings.RING_STEP].coerceIn(4f, 60f) * 16f
+            val now = android.os.SystemClock.uptimeMillis()
+            while (abs(ringAcc) >= step) {
+                val dir = if (ringAcc > 0) 1 else -1
+                ringAcc -= dir * step
+                if (now < ringHoldUntil) continue // a camera switch in progress: steps past it are dropped
+                if (mode == 0) stepFocal(dir) else { changeEv(dir); haptics.play(Haptics.Event.TICK) }
+            }
+            return
+        }
+        if (zoomBar.visibility != View.VISIBLE || zoomBar.alpha < 0.5f) { if (!beginZoomBar()) return }
+        val z = (zoomBar.zoom * factor).coerceIn(zoomBar.lo, zoomBar.hi)
+        if (z == zoomBar.zoom) return
+        val near = zoomBar.stops.indexOfFirst { abs(it.first / z - 1f) < 0.02f }
+        if (near >= 0 && near != zoomBarStop) haptics.play(Haptics.Event.TICK)
+        zoomBarStop = near
+        zoomBar.zoom = z
+        zoomTo(z)
+        main.removeCallbacks(ringIdle)
+        main.postDelayed(ringIdle, 700)
+    }
+
+    /** The focal length in use, as a magnification of the main lens (the buttons' scale). */
+    private fun currentRatio(): Float? {
+        val session = zsl ?: return null
+        val stop = lensButtons.map { it.first }.filter { Camera2CameraInfo.from(it.camera).cameraId == session.uiId }
+            .lastOrNull { it.zoom <= session.zoom * 1.01f } ?: return null
+        return session.zoom * stop.ratio / stop.zoom
+    }
+
+    /** The ring's focal-length mode: the next button's focal length ([dir] 1 longer, -1 wider). */
+    private fun stepFocal(dir: Int) {
+        val options = lensButtons.map { it.first }.sortedBy { it.ratio }
+        if (options.isEmpty()) return
+        val now = currentRatio() ?: 1f
+        val here = options.indices.minByOrNull { abs(options[it].ratio / now - 1f) } ?: 0
+        val next = here + dir
+        if (next !in options.indices) { haptics.play(Haptics.Event.LIMIT); return }
+        val before = zsl?.cameraId
+        selectLens(options[next])
+        // the other camera (main on its own, or 5) opens: hold the ring until it is there
+        if (zsl?.cameraId != before || zsl == null) ringHoldUntil = android.os.SystemClock.uptimeMillis() + 700
+        status.text = "${focalOf(options[next].ratio)} mm"
+    }
+
+    private fun startX17u() {
+        ring = X17u.Ring(this) { onRingTurn(it) }.takeIf { it.start() }
+        debugReceiver = X17u.Debug(this) { i -> main.post { onDebug(i) } }.also { it.register() }
+    }
+
+    private fun stopX17u() {
+        ring?.stop(); ring = null
+        debugReceiver?.unregister(); debugReceiver = null
+        main.removeCallbacks(ringIdle)
+    }
+
+    private fun onDebug(i: android.content.Intent) {
+        // a pending crash report holds the engine and camera back until it is closed; a debug
+        // command would otherwise open the camera with no engine to develop (「引擎未就绪」)
+        if (!heavyStarted) startEngineAndCamera()
+        if (i.hasExtra("zoom")) { zoomTo(i.getFloatExtra("zoom", 1f)); updateZoom() }
+        if (i.hasExtra("focal")) zsl?.focalLength = i.getFloatExtra("focal", 0f).takeIf { it > 0f }
+        if (i.hasExtra("ring")) onRingTurn(i.getFloatExtra("ring", 1f))
+        if (i.hasExtra("multi") || i.hasExtra("cropped") || i.hasExtra("pin") || i.hasExtra("trust") || i.hasExtra("insensor") ||
+            i.hasExtra("openid") || i.hasExtra("skey") || i.hasExtra("sdel") || i.hasExtra("sclear") || i.hasExtra("opmode") || i.hasExtra("rawsize") || i.hasExtra("cam5") || i.hasExtra("fallback") || i.hasExtra("noraw") || i.hasExtra("isz") || i.hasExtra("blob") || i.hasExtra("xmsizes") || i.hasExtra("zslring") || i.hasExtra("fullres")) bindCamera()
+        // vendor keys: on the next request
+        if (i.hasExtra("vkey") || i.hasExtra("vdel") || i.hasExtra("vclear")) zsl?.let { it.zoomTo(it.zoom) }
+        if (i.getBooleanExtra("shoot", false)) takePicture()
+        if (i.getBooleanExtra("fullshot", false)) zsl?.fullShot()
+        // a setting changed (--es setk app.ringmode --ef setv 1)
+        i.getStringExtra("setk")?.let { k -> store[k] = i.getFloatExtra("setv", 0f); android.util.Log.i(X17u.TAG, "setting $k = ${store[k]}") }
+        // a focal-length button pressed (--ei lens 46)
+        if (i.hasExtra("lens")) { val mm = i.getIntExtra("lens", 0); lensButtons.firstOrNull { focalOf(it.first.ratio) == mm }?.let { selectLens(it.first) }
+            ?: android.util.Log.w(X17u.TAG, "no $mm mm button: ${lensButtons.joinToString { focalOf(it.first.ratio).toString() }}") }
+        if (i.getBooleanExtra("state", false)) android.util.Log.i(X17u.TAG, "state: zsl=${zsl?.cameraId} multiRaw=${zsl?.multiRaw} " +
+            "croppedRaw=${zsl?.croppedRaw} zoom=${zoomNow()} lensJpeg=$lensJpeg rawCapture=$rawCapture ring=${ring?.sensor?.name} " +
+            "buttons=${lensButtons.joinToString { "%.2f@%.2f/%s".format(Locale.US, it.first.ratio, it.first.zoom, it.first.physicalId) }}")
+    }
+
+    /**
+     * The physical lens behind a focal-length button of a logical camera: its own, or (the
+     * logical camera's 1x) the lens whose focal length the logical camera has. Null: none to lock.
+     */
+    private fun lockIdFor(option: LensOption): String? {
+        option.physicalId?.let { return it }
+        if (Math.abs(option.zoom - 1f) > 0.05f) return null
+        val base = equivalentMm(option.camera).takeIf { it > 0f } ?: return null
+        return option.camera.physicalCameraInfosOrEmpty()
+            .minByOrNull { Math.abs(equivalentMm(it) / base - 1f) }
+            ?.takeIf { Math.abs(equivalentMm(it) / base - 1f) < 0.05f }
+            ?.let { runCatching { Camera2CameraInfo.from(it).cameraId }.getOrNull() }
+    }
+
+    /** The LensOption of the locked lens, if a button shows it. */
+    private fun lockedOption(): LensOption? =
+        X17u.pinned?.let { id -> lensButtons.firstOrNull { lockIdFor(it.first) == id }?.first }
+
+    /** Long press on a lens: lock it (or, locked already, back to the camera choosing). */
+    private fun toggleLock(option: LensOption): Boolean {
+        if (front) return false
+        val id = lockIdFor(option) ?: run {
+            android.widget.Toast.makeText(this, "这个焦段不是一颗独立镜头，不能锁定", android.widget.Toast.LENGTH_SHORT).show()
+            return true
+        }
+        haptics.play(Haptics.Event.SEGMENT)
+        if (X17u.pinned == id) setLock(null, option) else setLock(id, option)
+        return true
+    }
+
+    private fun setLock(id: String?, option: LensOption) {
+        X17u.pinned = id
+        getSharedPreferences("x17u", MODE_PRIVATE).edit().putString("pinned", id).apply()
+        android.widget.Toast.makeText(this,
+            if (id != null) "已锁定 ${focalOf(option.ratio)}mm 镜头：不再自动切换，近处或暗处也用它（长按解锁）"
+            else "已解锁：恢复由相机自动选镜头", android.widget.Toast.LENGTH_LONG).show()
+        // locked: the zoom is the lens's own (1 = all of it); unlocked: this lens's stop
+        pendingZoom = if (id != null) 1f else option.zoom
+        for ((o, b) in lensButtons) b.locked = id != null && lockIdFor(o) == id
+        bindCamera()
+    }
+
+    /** The developed photo cut to what the viewfinder showed (a zoom on the lens the RAW came from). */
+    private fun cropToView(d: org.photoall.film.engine.Developed, share: Float): org.photoall.film.engine.Developed {
+        val cut = if (share >= 0.97f) d.bitmap else X17u.cropCentre(d.bitmap, share)
+        // X17U: every photo at most 12.6 MP (35 mm develops from a 22 MP crop of the 50 MP frame)
+        val fitted = X17u.fit12(cut)
+        return if (fitted === d.bitmap) d else org.photoall.film.engine.Developed(fitted, d.passes, d.peakImageBytes, d.gpuMs, d.info)
     }
 
     private fun zoomBy(factor: Float) {
@@ -4440,10 +4767,12 @@ class CameraActivity : ComponentActivity() {
         val camera = camera
         if (session == null && camera == null) return
         val zoom = session?.zoom ?: camera!!.cameraInfo.zoomState.value?.zoomRatio ?: 1f
-        val id = session?.cameraId ?: Camera2CameraInfo.from(camera!!.cameraInfo).cameraId
+        val id = session?.uiId ?: Camera2CameraInfo.from(camera!!.cameraInfo).cameraId
         val mine = lensButtons.filter { Camera2CameraInfo.from(it.first.camera).cameraId == id }
-        val active = mine.lastOrNull { it.first.zoom <= zoom * 1.01f } ?: mine.firstOrNull()
-        val scale = active?.let { it.first.ratio / it.first.zoom } ?: 1f
+        // X17U: a locked lens: its zoom is its own (1 = the whole lens)
+        val lockedPair = session?.pinned?.let { p -> lensButtons.firstOrNull { lockIdFor(it.first) == p } }
+        val active = lockedPair ?: mine.lastOrNull { it.first.zoom <= zoom * 1.01f } ?: mine.firstOrNull()
+        val scale = if (lockedPair != null) lockedPair.first.ratio else active?.let { it.first.ratio / it.first.zoom } ?: 1f
         zoomLabel.text = zoomText(zoom * scale)
         overlay.rfFocal = focalOf(zoom * scale)
         // the lens in use shows where the zoom really is (pinching between lenses)
@@ -5058,7 +5387,14 @@ class CameraActivity : ComponentActivity() {
         val key = meter?.key ?: 0f // as the viewfinder showed it
         val manualEv = manualKept(controller, false, hdr)
         val dialEv = filmEv()
-        val focal35 = boundInfo?.let { (equivalentMm(it) * session.zoom).roundToInt().takeIf { mm -> mm > 0 } }
+        // X17U: a locked lens: its own focal length times its own zoom
+        val lockedRatio = session.pinned?.let { lockedOption()?.ratio }
+        // X17U: the focal length the buttons call it (the telephoto's 3.40 is its own 75 mm, not 3.4 x 23)
+        val stop = lensButtons.map { it.first }.filter { Camera2CameraInfo.from(it.camera).cameraId == session.uiId }
+            .lastOrNull { it.zoom <= session.zoom * 1.01f }
+        val focal35 = if (lockedRatio != null && referenceMm > 0f) (referenceMm * lockedRatio * maxOf(1f, session.zoom)).roundToInt()
+            else if (stop != null && referenceMm > 0f) focalOf(session.zoom * stop.ratio / stop.zoom)
+            else boundInfo?.let { (equivalentMm(it) * session.zoom).roundToInt().takeIf { mm -> mm > 0 } }
         val log = ShotLog()
         log.put("拍摄", "时间", stamp)
         log.put("拍摄", "格式", "RAW（DNG）冲洗")
@@ -5098,6 +5434,11 @@ class CameraActivity : ComponentActivity() {
             }
             log.put("拍摄", "取帧用时", "%d ms（%d 帧%s）".format(Locale.US, SystemClock.uptimeMillis() - started,
                 shot.dngs.size, if (shot.long) "，含长曝光" else ""))
+            // X17U: which lens the RAW came from, whether the sensor cropped it, and the view's share
+            log.put("拍摄", "RAW 来源镜头", shot.source?.let { "物理镜头 $it" + (shot.sourceResult.get(android.hardware.camera2.CaptureResult.LENS_FOCAL_LENGTH)
+                ?.let { f -> "（%.2f mm）".format(Locale.US, f) } ?: "") } ?: "组合相机 ${session.cameraId}")
+            log.put("拍摄", "RAW 读出", if (shot.rawCropped) "传感器内裁切（CROPPED_RAW）" else "整幅")
+            log.put("拍摄", "按取景裁切", if (shot.viewShare >= 0.97f) "不裁" else "保留中间 %.1f%%（%.2f 倍）".format(Locale.US, 100 * shot.viewShare, 1 / shot.viewShare))
             for (i in shot.dngs.indices)
                 log.put("每帧（拍摄计划）", "帧 $i", (if (i == shot.dngs.size - 1 && shot.long) "长曝光 " else "连拍 ") +
                     "曝光量 %.0f".format(Locale.US, shot.exposures[i] / 1e6) + if (i == 0) "（参考帧，最接近按快门的一帧）" else "")
@@ -5116,12 +5457,14 @@ class CameraActivity : ComponentActivity() {
             log.put(dev, "RAW 降噪 / 彩色降噪", "%.2f / %.2f".format(Locale.US, developOptions.rawDenoise, developOptions.chromaDenoise))
             log.put(dev, "HDR 影调压缩", developOptions.localTone)
             engineThread.later {
-                val ref = shot.reference
+                val ref = shot.sourceResult // X17U: the lens the RAW came from (its aperture, focal length)
+                // X17U: the telephoto's real focal length and f-number at its lens position
+                val optics = if (shot.source == "4") X17u.teleRatio(ref, shot.reference)?.let { X17u.teleOptics(it) } else null
                 val info = ShotInfo(
                     exposureNs = ref.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME),
                     iso = ref.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY),
-                    fNumber = ref.get(android.hardware.camera2.CaptureResult.LENS_APERTURE)?.toDouble(),
-                    focalMm = ref.get(android.hardware.camera2.CaptureResult.LENS_FOCAL_LENGTH)?.toDouble(),
+                    fNumber = optics?.second?.toDouble() ?: ref.get(android.hardware.camera2.CaptureResult.LENS_APERTURE)?.toDouble(),
+                    focalMm = optics?.first?.toDouble() ?: ref.get(android.hardware.camera2.CaptureResult.LENS_FOCAL_LENGTH)?.toDouble(),
                     focal35 = focal35,
                     make = android.os.Build.MANUFACTURER,
                     model = android.os.Build.MODEL,
@@ -5138,7 +5481,7 @@ class CameraActivity : ComponentActivity() {
                 finish(stamp, recipe, quality, kind, info, log) {
                     try {
                         try {
-                            engine().developDng(shot.dngs.map { it.handle }, params, developOptions)
+                            cropToView(engine().developDng(shot.dngs.map { it.handle }, params, developOptions), shot.viewShare)
                         } catch (e: RuntimeException) {
                             if (shot.dngs.size < 2) throw e
                             // the merge failed on the GPU (an Adreno 619 lost its device on a 6-frame
@@ -5150,7 +5493,7 @@ class CameraActivity : ComponentActivity() {
                                 runCatching { engine?.close() }
                                 engine = FilmEngine.create(assets)
                             }
-                            engine().developDng(listOf(shot.dngs[0].handle), params, developOptions)
+                            cropToView(engine().developDng(listOf(shot.dngs[0].handle), params, developOptions), shot.viewShare)
                         }
                     } finally {
                         shot.release()
@@ -5630,7 +5973,69 @@ class CameraActivity : ComponentActivity() {
      * on, 「⋯」 for rename, overwrite and delete in place. The picture behind is not dimmed, and
      * the page is as tall as what it holds.
      */
+    // ===== X17U: editing a preset with the camera's own controls =================================
+
+    private var editingPreset = -1
+    private var editingBefore: Map<String, Float>? = null
+    private var editBar: LinearLayout? = null
+
+    /**
+     * Puts preset [index] on, and the camera screen becomes its editor: the film card, the paper,
+     * the LUT, the 调参台 change it as usual; 保存 writes the preset's parts back from the settings,
+     * 取消 puts back what was on before.
+     */
+    private fun editPreset(index: Int) {
+        val preset = Presets.list(this).getOrNull(index) ?: return
+        editingBefore = Presets.capture(store)
+        editingPreset = index
+        Presets.apply(preset, store)
+        updateLabels()
+        haptics.play(Haptics.Event.SEGMENT)
+        val bar = editBar ?: LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(6), dp(6), dp(6))
+            background = Style.surface(this@CameraActivity, fill = Style.SURFACE, radiusDp = 18f, stroke = Style.ACCENT)
+            elevation = dp(6).toFloat()
+            viewfinderFrame.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(64) })
+            editBar = this
+        }
+        bar.removeAllViews()
+        bar.addView(TextView(this).apply {
+            text = "编辑预设「${preset.name}」"; textSize = 13f; setTextColor(Style.TEXT); typeface = Style.medium
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+        fun button(t: String, filled: Boolean, go: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 13f; typeface = Style.medium; gravity = Gravity.CENTER
+            setTextColor(if (filled) Style.BG else Style.TEXT)
+            setPadding(dp(14), 0, dp(14), 0)
+            background = Style.surface(this@CameraActivity, fill = if (filled) Style.ACCENT else Style.SURFACE_2, radiusDp = 14f)
+            Style.pressable(this)
+            setOnClickListener { go() }
+        }
+        bar.addView(button("取消", false) { endEditPreset(save = false) }, LinearLayout.LayoutParams(-2, dp(34)).apply { marginEnd = dp(6) })
+        bar.addView(button("保存", true) { endEditPreset(save = true) }, LinearLayout.LayoutParams(-2, dp(34)))
+        bar.visibility = View.VISIBLE
+        android.widget.Toast.makeText(this, "用胶卷卡片、相纸、LUT 与调参台调整，好了点「保存」", android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun endEditPreset(save: Boolean) {
+        val index = editingPreset
+        val name = Presets.list(this).getOrNull(index)?.name
+        if (save && index >= 0) {
+            Presets.update(this, index, store)
+            haptics.play(Haptics.Event.LOCKED)
+            status.text = "预设「$name」已保存"
+        } else {
+            editingBefore?.let { before -> for ((k, v) in before) if (store[k] != v) store[k] = v }
+            status.text = "已取消编辑"
+            updateLabels()
+        }
+        editingPreset = -1; editingBefore = null
+        editBar?.visibility = View.GONE
+    }
+
     private fun showPresets() {
+        Presets.normalize(this) // X17U: the shown first, the hidden after
         val defaultParts = setOf(Presets.Part.FILM, Presets.Part.PAPER, Presets.Part.LUT)
         val chosen = defaultParts.toMutableSet()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(8)) }
@@ -5730,16 +6135,75 @@ class CameraActivity : ComponentActivity() {
             // the presets
             val presets = Presets.list(this)
             if (presets.isEmpty()) return
-            root.addView(label("已存的预设 · ${presets.size}", 12f, Style.TEXT_3).apply { setPadding(dp(4), dp(18), 0, dp(8)) })
+            root.addView(label("已存的预设 · ${presets.size}（按住 ≡ 拖动排序；◉ 显示在左右滑动里，○ 不显示）", 12f, Style.TEXT_3).apply { setPadding(dp(4), dp(18), 0, dp(8)) })
+            // X17U: a row dragged by its handle to a new place
+            val rows = ArrayList<View>()
+            var dragFrom = -1
+            var dragDownY = 0f
+            var dragLastY = 0f
+            var dragScroll0 = 0
+            var edge = 0 // -1 scrolling up, 1 down, 0 still
+            fun scroller(): android.widget.ScrollView? = generateSequence(root.parent) { it.parent }.firstOrNull { it is android.widget.ScrollView } as? android.widget.ScrollView
+            fun follow() { // the dragged row under the finger, the sheet's scroll counted in
+                val r = rows.getOrNull(dragFrom) ?: return
+                r.translationY = dragLastY - dragDownY + ((scroller()?.scrollY ?: 0) - dragScroll0)
+            }
+            lateinit var autoScroll: Runnable
+            autoScroll = Runnable {
+                val sv = scroller()
+                if (dragFrom < 0 || edge == 0 || sv == null) return@Runnable
+                sv.scrollBy(0, edge * dp(14))
+                follow()
+                root.postDelayed(autoScroll, 16)
+            }
             for ((i, preset) in presets.withIndex()) {
                 val current = Presets.matches(preset, store)
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = Style.surface(this@CameraActivity, fill = Style.SURFACE, radiusDp = 14f, stroke = if (current) Style.ACCENT else Style.HAIRLINE)
+                    alpha = if (preset.hidden) 0.5f else 1f
                 }
+                rows += row
                 val head = LinearLayout(this).apply {
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(12), dp(10), dp(4), dp(10))
+                    setPadding(dp(2), dp(10), dp(4), dp(10))
+                    addView(label("≡", 20f, Style.TEXT_3).apply {
+                        gravity = Gravity.CENTER
+                        contentDescription = "按住拖动排序"
+                        setOnTouchListener { v, e ->
+                            when (e.actionMasked) {
+                                android.view.MotionEvent.ACTION_DOWN -> {
+                                    dragFrom = i; dragDownY = e.rawY; dragLastY = e.rawY; dragScroll0 = scroller()?.scrollY ?: 0; edge = 0
+                                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                                    row.elevation = dp(8).toFloat(); row.alpha = 0.9f
+                                    haptics.play(Haptics.Event.SEGMENT)
+                                }
+                                android.view.MotionEvent.ACTION_MOVE -> if (dragFrom == i) {
+                                    dragLastY = e.rawY
+                                    follow()
+                                    // near the sheet's top or bottom edge: the list scrolls along
+                                    val sv = scroller()
+                                    if (sv != null) {
+                                        val at = IntArray(2).also { sv.getLocationOnScreen(it) }[1]
+                                        val band = dp(72)
+                                        val want = when { e.rawY < at + band -> -1; e.rawY > at + sv.height - band -> 1; else -> 0 }
+                                        if (want != edge) { edge = want; root.removeCallbacks(autoScroll); if (edge != 0) root.post(autoScroll) }
+                                    }
+                                }
+                                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (dragFrom == i) {
+                                    edge = 0; root.removeCallbacks(autoScroll)
+                                    val centre = row.top + row.height / 2f + row.translationY
+                                    var to = 0
+                                    for ((k, r) in rows.withIndex()) if (k != i && r.top + r.height / 2f < centre) to++
+                                    dragFrom = -1
+                                    if (to != i) { Presets.move(this@CameraActivity, i, to); haptics.play(Haptics.Event.LOCKED) }
+                                    opened = -1
+                                    render()
+                                }
+                            }
+                            true
+                        }
+                    }, LinearLayout.LayoutParams(dp(34), dp(44)))
                     addView(PresetSwatch(presetStock(preset.values)), LinearLayout.LayoutParams(dp(26), dp(36)))
                     val texts = LinearLayout(this@CameraActivity).apply {
                         orientation = LinearLayout.VERTICAL
@@ -5775,6 +6239,13 @@ class CameraActivity : ComponentActivity() {
                         })
                     }
                     addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+                    // X17U: in the swipe or left out
+                    if (renaming != i && preset.isLook) addView(label(if (preset.hidden) "○" else "◉", 18f, if (preset.hidden) Style.TEXT_3 else Style.ACCENT).apply {
+                        gravity = Gravity.CENTER
+                        contentDescription = if (preset.hidden) "不在左右滑动里：点按显示" else "在左右滑动里：点按隐藏"
+                        Style.pressable(this)
+                        setOnClickListener { Presets.setHidden(this@CameraActivity, i, !preset.hidden); haptics.play(Haptics.Event.TICK); render() }
+                    }, LinearLayout.LayoutParams(dp(40), dp(44)))
                     if (renaming != i) addView(label("⋯", 20f, if (opened == i) Style.ACCENT else Style.TEXT_2).apply {
                         gravity = Gravity.CENTER
                         contentDescription = "更多操作"
@@ -5796,6 +6267,7 @@ class CameraActivity : ComponentActivity() {
                 if (opened == i && renaming != i) row.addView(LinearLayout(this).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(12), 0, dp(12), dp(12))
+                    addView(pill("编辑", true) { sheet?.dismiss(); studioSheet?.dismiss(); editPreset(i) }, LinearLayout.LayoutParams(0, dp(38), 0.9f).apply { marginEnd = dp(6) })
                     addView(pill("重命名", false) { renaming = i; render() }, LinearLayout.LayoutParams(0, dp(38), 1f))
                     addView(pill("用当前覆盖", false) {
                         Presets.update(this@CameraActivity, i, store)
@@ -6372,7 +6844,7 @@ class CameraActivity : ComponentActivity() {
                     setPadding(dp(8), dp(10), dp(8), dp(8))
                     background = Style.surface(this@CameraActivity, fill = Style.SURFACE_2, radiusDp = 14f,
                         stroke = if (chosen) Style.ACCENT else Style.HAIRLINE)
-                    contentDescription = CanisterView.displayName(name)
+                    contentDescription = CanisterView.displayName(name) + "：点按换上（带推荐相纸），双击恢复默认"
                     addView(CanisterView(this@CameraActivity).apply { stock = name }, LinearLayout.LayoutParams(dp(64), dp(82)))
                     addView(View(this@CameraActivity), LinearLayout.LayoutParams(1, dp(8)))
                     addView(label(12f).apply {
@@ -6393,8 +6865,20 @@ class CameraActivity : ComponentActivity() {
                     Style.pressable(this)
                     setOnClickListener {
                         cardsX = scroller.scrollX
+                        val now = android.os.SystemClock.uptimeMillis()
+                        // X17U: a second tap on the same film: that film's defaults
+                        if (lastFilmTap == -100 - i && now - lastFilmTapAt < 400) {
+                            lastFilmTap = -1
+                            resetFilm(i)
+                            return@setOnClickListener
+                        }
+                        lastFilmTap = -100 - i; lastFilmTapAt = now
                         if (!store.flag(Settings.FILM_ON)) store[Settings.FILM_ON] = 1f
-                        store["film"] = i.toFloat()
+                        // X17U: a new film comes with its own paper (the one its notes recommend)
+                        if (store["film"] != i.toFloat()) {
+                            store["film"] = i.toFloat()
+                            Presets.applyDefaultPaper(store, name, FilmEngine.papers)
+                        }
                         haptics.play(Haptics.Event.SEGMENT)
                     }
                 }

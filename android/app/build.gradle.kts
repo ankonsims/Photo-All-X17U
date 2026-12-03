@@ -25,17 +25,21 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "org.photoall.film"
+        // Side-by-side build for the Xiaomi 17 Ultra camera work: its own package, label and
+        // photo folder, so it installs next to the released app (signed with another key).
+        applicationId = "org.photoall.film.x17u"
         minSdk = 29
         targetSdk = 36
         versionCode = 143
-        versionName = "0.3.0"
+        versionName = "0.3.0-x17u"
         ndk { abiFilters += "arm64-v8a" }
+        buildConfigField("String", "PHOTO_DIR", "\"PhotoAll Film X17U\"")
+        resValue("string", "app_label", "Photo All X17U")
         buildConfigField("String", "REPORT_URL", "\"${localProps.getProperty("report.url", "")}\"")
         buildConfigField("String", "REPORT_TOKEN", "\"${localProps.getProperty("report.token", "")}\"")
     }
 
-    buildFeatures { buildConfig = true }
+    buildFeatures { buildConfig = true; resValues = true }
 
     externalNativeBuild {
         cmake {

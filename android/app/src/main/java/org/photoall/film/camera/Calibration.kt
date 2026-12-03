@@ -37,6 +37,8 @@ internal object Mat {
         val s = apply(bradfordM, from); val d = apply(bradfordM, to)
         return mul(invert(bradfordM)!!, mul(diag(d[0] / s[0], d[1] / s[1], d[2] / s[2]), bradfordM))
     }
+    /** Gains [k] on the Bradford cone responses, as an XYZ matrix (a von Kries white shift). */
+    fun cone(k: DoubleArray): DoubleArray = mul(invert(bradfordM)!!, mul(diag(k[0], k[1], k[2]), bradfordM))
     val D50 = doubleArrayOf(0.96422, 1.0, 0.82521)
     val D65 = doubleArrayOf(0.95047, 1.0, 1.08883)
     val XYZ_TO_SRGB = doubleArrayOf(3.2404542, -1.5371385, -0.4985314, -0.9692660, 1.8760108, 0.0415560, 0.0556434, -0.2040259, 1.0572252)

@@ -48,9 +48,11 @@ object Presets {
     /** The part a key belongs to: the development parameters are everything not named. */
     fun partOf(key: String): Part = PART_KEYS.entries.firstOrNull { key in it.value }?.key ?: Part.DEVELOP
 
-    class Preset(val name: String, val created: Long, val values: Map<String, Float>) {
+    class Preset(val name: String, val created: Long, val values: Map<String, Float>, val hidden: Boolean = false) {
         /** The parts this preset holds. */
         val parts: Set<Part> get() = values.keys.map { partOf(it) }.toSet()
+        /** A look (film, paper or LUT) rather than the 调参台's parameters alone: what a swipe steps through. */
+        val isLook: Boolean get() = parts.any { it == Part.FILM || it == Part.PAPER || it == Part.LUT }
     }
 
     fun list(context: Context): List<Preset> {
@@ -62,7 +64,7 @@ object Presets {
                 val v = o.optJSONObject("values") ?: return@mapNotNull null
                 val values = HashMap<String, Float>()
                 for (k in v.keys()) values[k] = v.optDouble(k).toFloat()
-                Preset(o.optString("name", "预设"), o.optLong("created"), values)
+                Preset(o.optString("name", "预设"), o.optLong("created"), values, o.optBoolean("hidden", false))
             }
         }.getOrDefault(emptyList())
     }
@@ -70,7 +72,7 @@ object Presets {
     private fun write(context: Context, presets: List<Preset>) {
         val array = JSONArray()
         for (p in presets) array.put(JSONObject().apply {
-            put("name", p.name); put("created", p.created)
+            put("name", p.name); put("created", p.created); if (p.hidden) put("hidden", true)
             put("values", JSONObject().apply { for ((k, v) in p.values) put(k, v.toDouble()) })
         })
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, array.toString()).apply()
@@ -94,12 +96,120 @@ object Presets {
 
     /** The preset's own parts, taken again from the settings now. */
     fun update(context: Context, index: Int, store: SettingValues) = write(context, list(context).mapIndexed { i, p ->
-        if (i == index) Preset(p.name, p.created, capture(store, p.parts)) else p
+        if (i == index) Preset(p.name, p.created, capture(store, p.parts), p.hidden) else p
     })
 
     fun rename(context: Context, index: Int, name: String) = write(context, list(context).mapIndexed { i, p ->
-        if (i == index) Preset(name, p.created, p.values) else p
+        if (i == index) Preset(name, p.created, p.values, p.hidden) else p
     })
+
+    /**
+     * Shown or left out of the swipe. The hidden sink to the end of the list; one shown again
+     * goes last of the shown, so the list reads: the presets in use, then the ones put away.
+     */
+    fun setHidden(context: Context, index: Int, hidden: Boolean) {
+        val l = list(context).toMutableList()
+        val p = l.getOrNull(index) ?: return
+        l.removeAt(index)
+        val moved = Preset(p.name, p.created, p.values, hidden)
+        if (hidden) l.add(moved) else l.add(l.count { !it.hidden }, moved)
+        write(context, l)
+    }
+
+    /** The shown first, the hidden after, each in their own order (written only when it changes). */
+    fun normalize(context: Context) {
+        val l = list(context)
+        val sorted = l.filter { !it.hidden } + l.filter { it.hidden }
+        if (sorted.map { it.created } != l.map { it.created }) write(context, sorted)
+    }
+
+    /** The preset at [from] moved to [to] (the order the list and the swipe follow). */
+    fun move(context: Context, from: Int, to: Int) {
+        val l = list(context).toMutableList()
+        if (from !in l.indices) return
+        val p = l.removeAt(from)
+        l.add(to.coerceIn(0, l.size), p)
+        write(context, l.filter { !it.hidden } + l.filter { it.hidden })
+    }
+
+    /**
+     * The paper a film is printed on by default: the one its notes (filmnotes.js, 在 Photo All
+     * 里) recommend; null for slides and Tri-X, scanned straight. An index into [papers].
+     */
+    fun defaultPaper(film: String, papers: List<String>): Int? {
+        fun paper(name: String) = papers.indexOfFirst { it == name }.takeIf { it >= 0 }
+        return when {
+            film.contains("positive") -> null
+            film.contains("double-x") -> paper("kodak 2302 (b/w)")
+            film.contains("vision3") || film.contains("verita") -> paper("kodak 2383")
+            film.contains("ektar") -> paper("kodak endura premier")
+            film.startsWith("fujifilm") -> paper("fujifilm crystal archive type ii")
+            else -> paper("kodak portra endura")
+        }
+    }
+
+    /** The film's default print: its paper (or a straight scan). Changes only what differs. */
+    fun applyDefaultPaper(store: SettingValues, film: String, papers: List<String>) {
+        val p = defaultPaper(film, papers)
+        if (p != null) { if (store[Settings.PRINT_ON] != 1f) store[Settings.PRINT_ON] = 1f; if (store["paper"] != p.toFloat()) store["paper"] = p.toFloat() }
+        else if (store[Settings.PRINT_ON] != 0f) store[Settings.PRINT_ON] = 0f
+    }
+
+    /** The development parameters (film and paper exposure, contrast, grain, halation…) back to default. */
+    fun resetDevelop(store: SettingValues): Int {
+        var changed = 0
+        for (k in keys.filter { partOf(it) == Part.DEVELOP }) {
+            val d = Settings.byKey[k]?.default ?: continue
+            if (store[k] != d) { store[k] = d; changed++ }
+        }
+        return changed
+    }
+
+    /** The presets a swipe steps through: looks, not hidden, in the list's order. */
+    fun swipeable(context: Context) = list(context).filter { !it.hidden && it.isLook }
+
+    private const val BUILTINS = "builtins_v1"
+
+    /**
+     * Once: a preset for every film stock with the paper the film notes (filmnotes.js, 在 Photo
+     * All 里) recommend for it; slides and Tri-X scanned straight (no print). Added after the
+     * user's own, film and paper only (the LUT and the development as they are).
+     */
+    /** "Pro 400H", "Vision3 50D": a film's name without its maker, its speed letters capital. */
+    fun filmTitle(name: String) = name.substringBefore(" (").split(' ')
+        .filter { it.isNotEmpty() && it !in setOf("kodak", "fujifilm") }
+        .joinToString(" ") { w -> w.split('-').joinToString("-") { it.replaceFirstChar { c -> c.uppercase() } } }
+        .replace(Regex("""(\d)([a-z]+)""")) { m -> m.groupValues[1] + m.groupValues[2].uppercase() }
+
+    fun seedBuiltins(context: Context, films: List<String>, papers: List<String>) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // the first built-ins were named "Pro 400h", "Vision3 50d": put right where still so
+        if (prefs.getBoolean(BUILTINS, false) && !prefs.getBoolean("builtin_names_v3", false) && films.isNotEmpty()) {
+            write(context, list(context).map { p ->
+                val i = p.values["film"]?.toInt()
+                val fixed = i?.let { films.getOrNull(it) }?.let { filmTitle(it) }
+                if (fixed != null && p.name.equals(fixed, ignoreCase = true) && p.name != fixed) Preset(fixed, p.created, p.values, p.hidden) else p
+            })
+            prefs.edit().putBoolean("builtin_names_v3", true).apply()
+        }
+        if (prefs.getBoolean(BUILTINS, false) || films.isEmpty() || papers.isEmpty()) return
+        fun paperFor(film: String): Int? = defaultPaper(film, papers)
+        fun pretty(name: String) = name.substringBefore(" (").split(' ')
+            .filter { it.isNotEmpty() && it !in setOf("kodak", "fujifilm") }
+            .joinToString(" ") { w -> w.split('-').joinToString("-") { it.replaceFirstChar { c -> c.uppercase() } } }
+            .replace("Xtra", "Xtra").replace("Push", "Push")
+        val start = System.currentTimeMillis()
+        val made = films.mapIndexed { i, film ->
+            val p = paperFor(film)
+            val values = HashMap<String, Float>()
+            values[Settings.FILM_ON] = 1f; values["film"] = i.toFloat()
+            if (p != null && p >= 0) { values[Settings.PRINT_ON] = 1f; values["paper"] = p.toFloat() }
+            else values[Settings.PRINT_ON] = 0f
+            Preset(filmTitle(film), start + i, values)
+        }
+        write(context, list(context) + made)
+        prefs.edit().putBoolean(BUILTINS, true).putBoolean("builtin_names_v3", true).apply()
+    }
 
     fun delete(context: Context, index: Int) = write(context, list(context).filterIndexed { i, _ -> i != index })
 

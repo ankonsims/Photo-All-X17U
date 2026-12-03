@@ -19,7 +19,7 @@
     <application
         android:name=".PhotoAllApp"
         android:networkSecurityConfig="@xml/network_security_config"
-        android:label="Photo All"
+        android:label="@string/app_label"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/FilmTheme"
@@ -57,7 +57,7 @@
         <!-- the app's own photo folder, for sharing and opening those photos -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="org.photoall.film.files"
+            android:authorities="${applicationId}.files"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/photo_paths" />

@@ -17,9 +17,9 @@ import java.io.File
  * app's own folder, which only this app's gallery lists.
  */
 object Photos {
-    const val FOLDER = "Pictures/PhotoAll Film/"
-    const val RAW_FOLDER = "Pictures/PhotoAll Film/RAW/"
-    private const val AUTHORITY = "org.photoall.film.files"
+    val FOLDER = "Pictures/${org.photoall.film.BuildConfig.PHOTO_DIR}/"
+    val RAW_FOLDER = "Pictures/${org.photoall.film.BuildConfig.PHOTO_DIR}/RAW/"
+    private val AUTHORITY = org.photoall.film.BuildConfig.APPLICATION_ID + ".files"
 
     /** The app's own photo folder: not indexed by the system, removed with the app. */
     fun privateDir(context: Context): File =

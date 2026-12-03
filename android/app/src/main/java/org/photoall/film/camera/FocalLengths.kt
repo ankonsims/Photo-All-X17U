@@ -22,7 +22,9 @@ object FocalLengths {
     private fun ints(text: String?): List<Int> =
         (text ?: "").split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..5000 }
 
-    fun custom(c: Context): List<Int> = ints(prefs(c).getString("custom", null)).distinct().sorted().take(MAX_CUSTOM)
+    // X17U: the 17 Ultra's stops beside its three lenses (14/23/75): 35 and 46 from the 50 MP
+    // main sensor, 100 the telephoto's optical end; the user's own list once they have one
+    fun custom(c: Context): List<Int> = ints(prefs(c).getString("custom", null) ?: "35,46,100").distinct().sorted().take(MAX_CUSTOM)
 
     fun hidden(c: Context): Set<Int> = ints(prefs(c).getString("hidden", null)).toSet()
 
