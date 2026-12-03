@@ -38,7 +38,7 @@
 
 | 版本 | 下载 |
 |---|---|
-| 0.3.0-x17u | [Releases](../../releases) 里的 `PhotoAll-X17U-0.3.0-x17u-debug.apk` |
+| 0.3.0-x17u | [下载 APK](https://github.com/ankonsims/Photo-All-X17U/releases/download/v0.3.0-x17u/PhotoAll-X17U-0.3.0-x17u-debug.apk)（历史版本见 [Releases](../../releases)） |
 
 debug 签名，和原版 Photo All 包名不同，两个可以同时装。需要允许安装未知来源应用。
 
