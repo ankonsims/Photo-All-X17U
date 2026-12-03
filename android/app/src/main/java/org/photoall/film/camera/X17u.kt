@@ -234,6 +234,8 @@ object X17u {
 
     /** At 1x on the main camera, the still read in the sensor's 14-bit dual-gain mode ([DCG_MODE]). */
     @Volatile var dcg14 = true
+    /** Comparison shooting: the main camera's ordinary 10-bit binned mode (1) for the "ordinary" still. */
+    @Volatile var plainStillMode: Int? = null
     /** The main sensor's 14-bit binned mode (current_mode; 4 and 5 measured 14 bit, 2026-12-02). */
     const val DCG_MODE = 4
 

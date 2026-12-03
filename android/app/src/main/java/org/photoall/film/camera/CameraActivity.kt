@@ -5356,6 +5356,62 @@ class CameraActivity : ComponentActivity() {
      * Zero-lag HDR: the frames the session already holds (the newest the reference) and,
      * with HDR_LONG, one longer frame right after; developed from memory.
      */
+    /**
+     * X17U comparison shooting (Settings.COMPARE): what a third-party app would ordinarily get
+     * at the same focal length, taken right after the X17U shot. [apply] switches the camera to
+     * it, [restore] back; [rebind]: the session has to be made again for it.
+     */
+    private class Baseline(val label: String, val rebind: Boolean, val apply: () -> Unit, val restore: () -> Unit)
+
+    private var compareTag: String? = null   // the B shot's label while it is being taken
+    private var compareBase: String? = null  // A's time stamp, B's name follows it
+    private var comparePlan: Baseline? = null
+
+    private fun baselineFor(session: ZslCamera): Baseline? = when {
+        session.cameraId == X17u.MAIN_ID && session.zoom < X17u.FULL_MIN_ZOOM && X17u.dcg14 ->
+            Baseline("10 bit 四合一 RAW", false, { X17u.dcg14 = false; X17u.plainStillMode = 1 },
+                { X17u.dcg14 = true; X17u.plainStillMode = null })
+        session.cameraId == X17u.MAIN_ID && session.zoom >= X17u.FULL_MIN_ZOOM && X17u.fullRes ->
+            Baseline("1250 万像素 RAW 裁切放大", true, { X17u.fullRes = false; X17u.dcg14 = false; X17u.plainStillMode = 1 },
+                { X17u.fullRes = true; X17u.dcg14 = true; X17u.plainStillMode = null })
+        session.cameraId == X17u.HIDDEN_BACK && X17u.hiddenBack && session.zoom >= 3f ->
+            Baseline("0 号相机（光学停在 3.4x，再数码裁切）", true, { X17u.hiddenBack = false }, { X17u.hiddenBack = true })
+        else -> null
+    }
+
+    private fun startBaseline(plan: Baseline, base: String) {
+        compareBase = base
+        compareTag = plan.label
+        comparePlan = plan
+        status.text = "对比：再拍一张「${plan.label}」，请保持不动…"
+        plan.apply()
+        if (plan.rebind) { pendingZoom = zsl?.zoom; bindCamera() } // the same focal length on the new session
+        shootBaseline(if (plan.rebind) 2500L else 700L, 0)
+    }
+
+    /** B once the camera is back (a rebound session needs its zero-lag ring filled first). */
+    private fun shootBaseline(delayMs: Long, tries: Int) {
+        main.postDelayed({
+            if (comparePlan == null) return@postDelayed
+            val s = zsl
+            if (s == null || capturing || developing >= 2) {
+                if (tries < 24) shootBaseline(500L, tries + 1)
+                else { endCompare(); status.text = "对比的第二张没拍成：相机没有准备好" }
+                return@postDelayed
+            }
+            takeZsl(s)
+        }, delayMs)
+    }
+
+    private fun endCompare() {
+        val plan = comparePlan ?: return
+        comparePlan = null
+        compareTag = null
+        compareBase = null
+        plan.restore()
+        if (plan.rebind) { pendingZoom = zsl?.zoom; bindCamera() }
+    }
+
     private fun takeZsl(session: ZslCamera) {
         if (capturing) {
             status.text = "上一张还在拍摄…"
@@ -5376,7 +5432,7 @@ class CameraActivity : ComponentActivity() {
         val options = DevelopOptions(maxLongEdge = store.longEdge, seed = Random.nextInt(), displayP3 = false)
         val quality = store[Settings.JPEG_QUALITY].toInt()
         val rawEv = store[Settings.RAW_EV]
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val shotTime = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         developing++
         status.text = "${work()}中（$developing 张）…"
         val controller = exposure
@@ -5395,8 +5451,18 @@ class CameraActivity : ComponentActivity() {
         val focal35 = if (lockedRatio != null && referenceMm > 0f) (referenceMm * lockedRatio * maxOf(1f, session.zoom)).roundToInt()
             else if (stop != null && referenceMm > 0f) focalOf(session.zoom * stop.ratio / stop.zoom)
             else boundInfo?.let { (equivalentMm(it) * session.zoom).roundToInt().takeIf { mm -> mm > 0 } }
+        // X17U comparison: this shot is A (X17U, B follows) or B (the ordinary way), named as a pair
+        val pairB = compareTag
+        val plan = if (pairB == null && store.flag(Settings.COMPARE)) baselineFor(session) else null
+        val stamp = when {
+            pairB != null -> "${compareBase ?: shotTime}_B"
+            plan != null -> "${shotTime}_A"
+            else -> shotTime
+        }
         val log = ShotLog()
         log.put("拍摄", "时间", stamp)
+        if (pairB != null) log.put("对比拍摄", "这一张", "B · 普通方式：$pairB（与同名 _A 成对）")
+        else if (plan != null) log.put("对比拍摄", "这一张", "A · X17U（随后拍 B：${plan.label}）")
         log.put("拍摄", "格式", "RAW（DNG）冲洗")
         log.put("拍摄", "模式", if (hdr) "HDR（零延迟连拍）" else "单张（Camera2 直接取 RAW）")
         log.put("拍摄", "拍摄前压暗", "%.2f 档（取景器提亮同样多）".format(Locale.US, controller?.under ?: 0.0))
@@ -5420,6 +5486,9 @@ class CameraActivity : ComponentActivity() {
         else exposureStarted(frameMs(ring), last = long == null)
         session.shoot(frames, long, orientation, taken = { main.post { capturing = false; if (!shotClacked) clack() } }) { shot ->
             main.post { capturing = false; if (!shotClacked) clack() }
+            // X17U comparison: B right after A; after B (taken or not) the camera as it was
+            if (pairB != null) main.post { endCompare() }
+            else if (plan != null && shot != null) main.post { startBaseline(plan, shotTime) }
             if (shot == null) {
                 val why = session.stillError
                 if (why != null) org.photoall.film.CrashReport.note(this, "Camera2 RAW 拍摄失败", IllegalStateException(why))
@@ -5471,13 +5540,14 @@ class CameraActivity : ComponentActivity() {
                     takenMs = System.currentTimeMillis(),
                 )
                 handTuneShot { shot.dngs[0].save(it) }
-                if (store.flag(Settings.KEEP_RAW)) runCatching {
+                if (store.flag(Settings.KEEP_RAW) || pairB != null || plan != null) runCatching {
                     val file = File(cacheDir, "FILM_$stamp.dng")
                     shot.dngs[0].save(file)
                     Photos.saveDng(this@CameraActivity, file, "FILM_$stamp.dng", store.flag(Settings.PRIVATE_PHOTOS))
                     file.delete()
                 }
-                val kind = if (!hdr) "RAW · Camera2" else "HDR 零延迟 ${shot.dngs.size} 帧" + if (shot.long) "（含长曝光）" else ""
+                val kind = (if (!hdr) "RAW · Camera2" else "HDR 零延迟 ${shot.dngs.size} 帧" + if (shot.long) "（含长曝光）" else "") +
+                    (if (pairB != null) " · 对比 B（$pairB）" else if (plan != null) " · 对比 A（X17U）" else "")
                 finish(stamp, recipe, quality, kind, info, log) {
                     try {
                         try {

@@ -781,6 +781,13 @@ class ZslCamera(
                     runCatching { b.set(X17u.CURRENT_MODE, X17u.DCG_MODE) }
                     runCatching { b.set(X17u.REMOSAIC, 0.toByte()) }
                 }
+                // X17U comparison: the ordinary binned mode asked for by name (the sensor stays in
+                // the 14-bit mode after a 14-bit still otherwise)
+                val plainMode = X17u.plainStillMode
+                if (!fullStill && !X17u.dcg14 && plainMode != null && cameraId == X17u.MAIN_ID && !X17u.noRaw) {
+                    runCatching { b.set(X17u.CURRENT_MODE, plainMode) }
+                    runCatching { b.set(X17u.REMOSAIC, 0.toByte()) }
+                }
                 if (fullStill) {
                     // the shading map is the whole sensor's: it would brighten the crop's corners
                     b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_OFF)

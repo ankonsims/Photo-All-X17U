@@ -86,6 +86,7 @@ object Settings {
     const val RING_STEP = "app.ringstep"   // degrees of the ring for one step (stops and EV)
     const val AUTO_ROTATE = "app.autorotate"
     const val SWIPE_PRESETS = "app.swipepresets" // the card's swipe and the landscape roller step through presets
+    const val COMPARE = "app.x17ucompare" // X17U: each shot followed by the ordinary third-party way at the same focal length
     const val FILM_ISO = "app.filmiso"
     const val FOCUS = "app.focus"            // 0 continuous AF, 1 tap-and-lock AF, 2 manual
     const val FOCUS_DISTANCE = "app.focusdist" // manual: 0 = infinity .. 1 = closest
@@ -183,6 +184,7 @@ object Settings {
             Setting.Slider(RING_STEP, "控制环每格转动角度（切换焦段与曝光补偿）", "相机", 6f, 40f, 15f, integer = true, format = "%.0f°"),
             Setting.Toggle(AUTO_ROTATE, "自动横竖屏（转动手机停稳即切换，不用点）", "相机", true),
             Setting.Toggle(SWIPE_PRESETS, "左右滑动胶卷卡片 / 横屏滚轮：切换预设（关闭则切换胶片、相纸、LUT）", "相机", true),
+            Setting.Toggle(COMPARE, "对比拍摄：每按一次快门，同一焦段再用「普通第三方 App 的方式」拍一张，两张都保留 RAW（23 / 35 / 46 / 75 / 100 mm；请架稳手机）", "相机", false),
             Setting.Toggle(FILM_ISO, "按胶片 ISO 曝光", "", false),
             Setting.Choice(GUIDES, "取景参考线", "", guideNames, 1),
             Setting.Toggle(HISTOGRAM, "实时直方图（按胶片效果）", "", true),
