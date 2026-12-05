@@ -1,14 +1,18 @@
 # Photo All X17U · 小米 17 Ultra 全焦段 RAW 胶片相机
 
+![小米 17 Ultra 用 X17U 在 46 mm 拍的楼群](docs/x17u/banner.jpg)
+
+<sub>17 Ultra + X17U，46 mm，Kodak Vision3 500T 印放到 Kodak 2383，App 直出的 JPEG 横向裁切。</sub>
+
 [Photo All](https://github.com/YZH2006517/Photo-All-Android) 是一款开源胶片相机：按下快门后，RAW 交给手机 GPU 上的光谱胶片引擎冲洗，先曝光到胶片，再印放到相纸。X17U 是它针对小米 17 Ultra 的改造分支，目标只有一个：让第三方 App 也能用上这台手机每一颗镜头的最高规格 RAW。
 
 原版在小米上只有主摄 1x 能拍 RAW，其余焦段退回 JPEG；长焦的光学变焦被锁在 3.4x，主摄 2x 只能把 1250 万像素的图裁一半再放大。X17U 把 14 到 100 mm 六个焦段都接到了 RAW，每张成片统一 1250 万像素。
 
 > 只适配小米 17 Ultra（徕卡版 2512BPNDAC / nezha，HyperOS 4.0，Android 17 实测）。与原版 Photo All 包名不同，可以同时安装。
 
-![46 mm：普通 2x 裁切（左）与 5000 万像素 RAW 裁切（右）](docs/x17u/46mm-binned-vs-50mp.jpg)
+![46 mm：普通方式（左）与 X17U（右），下排是黄框处放大](docs/x17u/46mm-compare.jpg)
 
-<sub>46 mm（2x）局部 100%。左：第三方 App 常规做法，1250 万像素 RAW 裁中间再放大；右：X17U，5000 万像素全尺寸 RAW 裁中间。</sub>
+<sub>46 mm，同一位置先后拍的两张（X17U 先拍，相隔几秒，手持），都用 Vision3 500T + 2383 冲洗。左：第三方 App 常规做法，1250 万像素 RAW 裁中间再放大；右：X17U，5000 万像素全尺寸 RAW 裁中间。下排放大处，左边塔尖的竖线糊成彩色纹，右边竖线是分开的。两张构图有轻微错位、色调略有不同，来自先后两次手持拍摄，不是两种方式本身的差别。</sub>
 
 ## 每个焦段拿到的是什么
 
