@@ -318,6 +318,22 @@ object X17u {
         return listOf(10, 12, 14).minBy { abs(it - bits) }.takeIf { abs(it - bits) < 0.8 }
     }
 
+    /**
+     * A RAW_SENSOR frame the camera handed over before it was written through: its last row is
+     * still zero but it is not a packed frame (packed rows fill exactly bits/16 of the buffer).
+     * Seen on the telephoto in daylight (2026-12-05): 12 % of the rows, or almost none, held the
+     * picture; developed, the rest came out flat grey.
+     */
+    fun incomplete(image: android.media.Image): Boolean {
+        if (image.format != android.graphics.ImageFormat.RAW_SENSOR) return false
+        val plane = image.planes[0]
+        val shorts = plane.buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val stride = plane.rowStride / 2
+        val y = image.height - 1
+        for (x in 0 until minOf(image.width, 256)) if (shorts.get(y * stride + x) != 0.toShort()) return false
+        return packedBits(image) == null
+    }
+
     /** MIPI RAW10/12/14 to RAW16 (one little-endian value a pixel, width*2 a row). */
     fun unpack(image: android.media.Image, bits: Int): java.nio.ByteBuffer {
         val w = image.width; val h = image.height

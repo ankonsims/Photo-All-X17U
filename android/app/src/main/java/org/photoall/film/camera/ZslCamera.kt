@@ -853,11 +853,24 @@ class ZslCamera(
     }
 
     // Handler thread: DNGs for the frames (in memory), then report.
+    /** X17U: stills taken again because the camera handed over an incomplete RAW (see X17u.incomplete). */
+    private var retakes = 0
+
     private fun finish(long: Image?) {
         val done = pending ?: return
         pending = null
         val frames = pendingFrames + listOfNotNull(long)
         pendingFrames = emptyList()
+        // X17U: an incomplete RAW (written only partly, the photo came out grey): take it again, once
+        if (long == null && frames.size == 1 && retakes < 1 && runCatching { X17u.incomplete(frames[0]) }.getOrDefault(false)) {
+            Log.w(X17u.TAG, "incomplete RAW ${frames[0].width}x${frames[0].height} (zero rows past the data, not packed): taking it again")
+            frames.forEach { it.close() }
+            retakes++
+            val taken = pendingTaken ?: {}
+            handler.post { shootStill(pendingOrientation, taken, done) }
+            return
+        }
+        retakes = 0
         val reference = results[frames.first().timestamp]
         if (reference == null) {
             Log.w(TAG, "no capture result for the reference frame")
@@ -891,7 +904,15 @@ class ZslCamera(
         }.getOrDefault(1f).let { share ->
             // X17U: a logical camera that fell back to the main lens past its tele threshold (camera 0 at
             // 3.4x in dim light): the main lens is the logical camera's 1x, so the view is 1/zoom of it
-            if (share >= 0.97f && refSource == X17u.MAIN_ID && cameraId != X17u.MAIN_ID && zoom > 1.05f) {
+            // X17U: the telephoto's frame is its optical ratio over the zoom asked for (75 mm: all of
+            // it; camera 0 at 100 mm: 3.4/4.3). The preview's crop region once said 1/3.4 at 75 mm
+            // (2026-12-05, a daylight frame that also came out blank) and cropped the photo to a sliver.
+            val opt = if (refSource == "4") X17u.teleRatio(refPhysical, reference) else null
+            if (opt != null && zoom > 1f) {
+                val fromOptics = (opt / zoom).coerceIn(0.05f, 1f)
+                if (abs(fromOptics - share) > 0.05f) Log.w(X17u.TAG, "tele view share %.3f from the preview, %.3f from the optics (%.2f/%.2f): using the optics".format(java.util.Locale.US, share, fromOptics, opt, zoom))
+                fromOptics
+            } else if (share >= 0.97f && refSource == X17u.MAIN_ID && cameraId != X17u.MAIN_ID && zoom > 1.05f) {
                 Log.i(X17u.TAG, "RAW from the main lens at %.2fx on camera $cameraId: cropped to 1/zoom".format(java.util.Locale.US, zoom))
                 (1f / zoom).coerceIn(0.05f, 1f)
             } else share
