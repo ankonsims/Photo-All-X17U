@@ -238,6 +238,14 @@ object X17u {
     @Volatile var plainStillMode: Int? = null
     /** The main sensor's 14-bit binned mode (current_mode; 4 and 5 measured 14 bit, 2026-12-02). */
     const val DCG_MODE = 4
+    /**
+     * The dual-gain mode tops out near ISO 800 (2026-12-05, a dark room: the ordinary mode metered
+     * ISO 12750 at 1/100, the 14-bit still came back at ISO 797, four stops darker). Above this the
+     * still stays in the ordinary mode, which reaches the exposure the meter asked for.
+     */
+    const val DCG_MAX_ISO = 800
+    /** The 14-bit dual-gain mode for a still metered at [iso] (null: not known yet, assumed fine). */
+    fun dcgFor(iso: Int?): Boolean = dcg14 && (iso == null || iso <= DCG_MAX_ISO)
 
     /** The camera to open for [id] at [zoom]: the main camera on its own, or the hidden back camera 5. */
     fun openId(manager: android.hardware.camera2.CameraManager, id: String, zoom: Float = 1f): String {
@@ -360,6 +368,19 @@ object X17u {
      * 14-bit values in an ordinary 16-bit RAW buffer (camera 5 in Xiaomi's photo mode 0x8001):
      * the image is fine, but the DNG's levels from the capture result say 10-bit (64, 1023).
      */
+    /** The share of 4096 sampled RAW16 values under [value] (a 14-bit frame has almost none under its black 1024). */
+    fun belowShare(image: android.media.Image, value: Int): Float {
+        if (image.format != android.graphics.ImageFormat.RAW_SENSOR) return 1f
+        val plane = image.planes[0]
+        val shorts = plane.buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        var low = 0
+        for (k in 0 until 4096) {
+            val y = (k * 7919L % image.height).toInt(); val x = (k * 104729L % image.width).toInt()
+            if ((shorts.get(y * plane.rowStride / 2 + x).toInt() and 0xFFFF) < value) low++
+        }
+        return low / 4096f
+    }
+
     fun wide14(image: android.media.Image): Boolean {
         if (image.format != android.graphics.ImageFormat.RAW_SENSOR) return false
         val plane = image.planes[0]

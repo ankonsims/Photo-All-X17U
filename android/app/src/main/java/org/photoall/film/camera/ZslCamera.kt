@@ -776,7 +776,7 @@ class ZslCamera(
                 }
                 blobReader?.let { b.addTarget(it.surface) }
                 settings(b)
-                if (!fullStill && X17u.dcg14 && cameraId == X17u.MAIN_ID && !X17u.noRaw) {
+                if (!fullStill && X17u.dcgFor(exposure.live?.iso) && cameraId == X17u.MAIN_ID && !X17u.noRaw) {
                     // the main camera's 14-bit dual-gain binned mode for this frame only
                     runCatching { b.set(X17u.CURRENT_MODE, X17u.DCG_MODE) }
                     runCatching { b.set(X17u.REMOSAIC, 0.toByte()) }
@@ -888,7 +888,14 @@ class ZslCamera(
                     (Build.VERSION.SDK_INT < 30 || abs((p.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: zoom) - zoom) < 0.01f)
             }
             X17u.viewShare(preview ?: reference, refSource, characteristics) { physicalCharacteristics(it) }
-        }.getOrDefault(1f)
+        }.getOrDefault(1f).let { share ->
+            // X17U: a logical camera that fell back to the main lens past its tele threshold (camera 0 at
+            // 3.4x in dim light): the main lens is the logical camera's 1x, so the view is 1/zoom of it
+            if (share >= 0.97f && refSource == X17u.MAIN_ID && cameraId != X17u.MAIN_ID && zoom > 1.05f) {
+                Log.i(X17u.TAG, "RAW from the main lens at %.2fx on camera $cameraId: cropped to 1/zoom".format(java.util.Locale.US, zoom))
+                (1f / zoom).coerceIn(0.05f, 1f)
+            } else share
+        }
         val rawCropped = Build.VERSION.SDK_INT >= 34 && run {
             val r = refPhysical?.get(CaptureResult.SCALER_RAW_CROP_REGION) ?: reference.get(CaptureResult.SCALER_RAW_CROP_REGION)
             val a = (refSource?.let { physicalCharacteristics(it) } ?: characteristics).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -927,7 +934,17 @@ class ZslCamera(
                     if (bits != null) Log.i(X17u.TAG, "frame $i: packed RAW$bits (${f.width}x${f.height}), unpacking")
                     val crop = fullReader != null && f.width == fullSize.width
                     if (wide) Log.i(X17u.TAG, "frame $i: 14-bit RAW16 (${f.width}x${f.height}), levels 1024/16383")
-                    val levels = bits?.let { X17u.levels(it) } ?: if (wide) X17u.levels(14) else null
+                    // a dark 14-bit frame (black 1024, little above it) that the bright-sample test above
+                    // misses: the result says 14-bit levels and almost nothing lies under 900. Without its
+                    // levels the DNG kept white 1023 under black 1024 and could not be developed.
+                    val resultBlack = (physical ?: result).get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.maxOrNull()
+                    val dark14 = bits == null && !wide && resultBlack != null && resultBlack >= 1000f &&
+                        runCatching { X17u.belowShare(f, 900) < 0.05f }.getOrDefault(false)
+                    // the rarer case: 10-bit data under a 14-bit result (a still read before the mode switch)
+                    val stale10 = bits == null && !wide && !dark14 && resultBlack != null && resultBlack >= 1000f
+                    if (dark14) Log.i(X17u.TAG, "frame $i: dark 14-bit RAW16, levels 1024/16383")
+                    if (stale10) Log.w(X17u.TAG, "frame $i: 10-bit data under a 14-bit result (black $resultBlack): levels 64/1023")
+                    val levels = bits?.let { X17u.levels(it) } ?: if (wide || dark14) X17u.levels(14) else if (stale10) X17u.levels(10) else null
                     // X17U: the telephoto's and the ultra-wide's white brought to the main lens's
                     val lensWhite = X17u.lensWhite(source ?: cameraId)
                     creator.use { creator ->

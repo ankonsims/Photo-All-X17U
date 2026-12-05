@@ -5368,13 +5368,15 @@ class CameraActivity : ComponentActivity() {
     private var comparePlan: Baseline? = null
 
     private fun baselineFor(session: ZslCamera): Baseline? = when {
-        session.cameraId == X17u.MAIN_ID && session.zoom < X17u.FULL_MIN_ZOOM && X17u.dcg14 ->
+        // 23 mm: only where the still really is 14-bit (dim light keeps the ordinary mode, see X17u.DCG_MAX_ISO)
+        session.cameraId == X17u.MAIN_ID && session.zoom < X17u.FULL_MIN_ZOOM && X17u.dcgFor(exposure?.live?.iso) ->
             Baseline("10 bit 四合一 RAW", false, { X17u.dcg14 = false; X17u.plainStillMode = 1 },
                 { X17u.dcg14 = true; X17u.plainStillMode = null })
         session.cameraId == X17u.MAIN_ID && session.zoom >= X17u.FULL_MIN_ZOOM && X17u.fullRes ->
             Baseline("1250 万像素 RAW 裁切放大", true, { X17u.fullRes = false; X17u.dcg14 = false; X17u.plainStillMode = 1 },
                 { X17u.fullRes = true; X17u.dcg14 = true; X17u.plainStillMode = null })
-        session.cameraId == X17u.HIDDEN_BACK && X17u.hiddenBack && session.zoom >= 3f ->
+        // past 75 mm only: at the tele's own 3.4x both ways are the same optics
+        session.cameraId == X17u.HIDDEN_BACK && X17u.hiddenBack && session.zoom > 3.45f ->
             Baseline("0 号相机（光学停在 3.4x，再数码裁切）", true, { X17u.hiddenBack = false }, { X17u.hiddenBack = true })
         else -> null
     }
@@ -5383,7 +5385,7 @@ class CameraActivity : ComponentActivity() {
         compareBase = base
         compareTag = plan.label
         comparePlan = plan
-        status.text = "对比：再拍一张「${plan.label}」，请保持不动…"
+        status.text = "对比：再拍一张「${plan.label}」，别动手机，别离开相机…"
         plan.apply()
         if (plan.rebind) { pendingZoom = zsl?.zoom; bindCamera() } // the same focal length on the new session
         shootBaseline(if (plan.rebind) 2500L else 700L, 0)
@@ -5410,6 +5412,9 @@ class CameraActivity : ComponentActivity() {
         compareBase = null
         plan.restore()
         if (plan.rebind) { pendingZoom = zsl?.zoom; bindCamera() }
+        // the pair is in: say so (leaving the camera before this loses B)
+        main.postDelayed({ if (comparePlan == null) status.text = "对比两张都拍好了（A：X17U，B：普通方式）" }, 600)
+        haptics.play(Haptics.Event.STOP)
     }
 
     private fun takeZsl(session: ZslCamera) {
@@ -5540,15 +5545,16 @@ class CameraActivity : ComponentActivity() {
                     takenMs = System.currentTimeMillis(),
                 )
                 handTuneShot { shot.dngs[0].save(it) }
-                if (store.flag(Settings.KEEP_RAW) || pairB != null || plan != null) runCatching {
+                val pair = pairB != null || plan != null
+                if (store.flag(Settings.KEEP_RAW) || pair) runCatching {
                     val file = File(cacheDir, "FILM_$stamp.dng")
                     shot.dngs[0].save(file)
-                    Photos.saveDng(this@CameraActivity, file, "FILM_$stamp.dng", store.flag(Settings.PRIVATE_PHOTOS))
+                    Photos.saveDng(this@CameraActivity, file, "FILM_$stamp.dng", pair || store.flag(Settings.PRIVATE_PHOTOS))
                     file.delete()
                 }
                 val kind = (if (!hdr) "RAW · Camera2" else "HDR 零延迟 ${shot.dngs.size} 帧" + if (shot.long) "（含长曝光）" else "") +
                     (if (pairB != null) " · 对比 B（$pairB）" else if (plan != null) " · 对比 A（X17U）" else "")
-                finish(stamp, recipe, quality, kind, info, log) {
+                finish(stamp, recipe, quality, kind, info, log, keepPrivate = pair) {
                     try {
                         try {
                             cropToView(engine().developDng(shot.dngs.map { it.handle }, params, developOptions), shot.viewShare)
@@ -6659,7 +6665,9 @@ class CameraActivity : ComponentActivity() {
 
     // Engine thread: develop, save, report.
     private fun finish(stamp: String, recipe: Map<String, Float>, quality: Int, source: String, shot: ShotInfo?,
-                       log: ShotLog?, develop: () -> Developed) {
+                       log: ShotLog?, keepPrivate: Boolean = false, develop: () -> Developed) {
+        // X17U comparison pairs stay out of the phone's gallery: the app's own album
+        val private = keepPrivate || store.flag(Settings.PRIVATE_PHOTOS)
         val start = System.nanoTime()
         val message = try {
             // The creative LUT chosen at the shot (the engine may have moved on since).
@@ -6680,9 +6688,8 @@ class CameraActivity : ComponentActivity() {
             val paper = FilmEngine.papers[recipe.getValue("paper").toInt().coerceIn(0, FilmEngine.papers.lastIndex)]
             // What the gallery shows as the photo's recipe.
             val text = recipeText(filmOn, recipe["stage print"] != 0f, stock, paper, lut.first)
-            Photos.saveJpeg(this, image, name, quality, "$text · $source", shot,
-                private = store.flag(Settings.PRIVATE_PHOTOS))
-            saveFramed(image, name, quality, "$text · $source", shot, if (filmOn) stock else "直出")
+            Photos.saveJpeg(this, image, name, quality, "$text · $source", shot, private = private)
+            saveFramed(image, name, quality, "$text · $source", shot, if (filmOn) stock else "直出", private)
             val savedAt = System.nanoTime()
             runOnUiThread { advanceRoll(); updateLabels() }
             if (log != null) {
@@ -6725,7 +6732,7 @@ class CameraActivity : ComponentActivity() {
             Log.e(TAG, "develop failed", e)
             org.photoall.film.CrashReport.note(this, "冲洗失败（$source）", e)
             // a RAW this app cannot read: say so plainly, and shoot JPEG on this lens from now on
-            if (e.message?.let { it.contains("DNG") || it.contains("lossless JPEG") } == true) runOnUiThread {
+            if (e.message?.let { (it.contains("DNG") && !it.contains("white level")) || it.contains("lossless JPEG") } == true) runOnUiThread {
                 val id = boundInfo?.let { Camera2CameraInfo.from(it).cameraId }
                 if (id != null) getSharedPreferences("camera_quirks", MODE_PRIVATE).edit().putBoolean("raw_unusable_$id", true).apply()
                 degraded("这台手机的 RAW 格式暂时无法冲洗，已自动改用 JPEG 拍摄")
@@ -7671,7 +7678,8 @@ class CameraActivity : ComponentActivity() {
      * Engine thread: with 拍摄时直接套用 on, a second copy of the shot in the chosen border,
      * numbered with this frame of the roll. The original is saved as usual either way.
      */
-    private fun saveFramed(bitmap: Bitmap, name: String, quality: Int, description: String, shot: ShotInfo?, film: String) {
+    private fun saveFramed(bitmap: Bitmap, name: String, quality: Int, description: String, shot: ShotInfo?, film: String,
+                           private: Boolean = store.flag(Settings.PRIVATE_PHOTOS)) {
         if (!store.flag(Settings.FRAME_AUTO)) return
         // the design made in the album's border editor
         val design = org.photoall.film.gallery.FrameDesign.load(this)
@@ -7680,7 +7688,7 @@ class CameraActivity : ComponentActivity() {
             val data = org.photoall.film.gallery.FrameDesigner.data(this, shot, description, film, rollFrame() + 1, System.currentTimeMillis())
             val framed = org.photoall.film.gallery.FrameDesigner.render(bitmap, design, data, maxLong = 8192)
             Photos.saveJpeg(this, framed, name.removeSuffix(".jpg") + "_frame.jpg", quality,
-                "$description · 边框 ${design.border.label}", shot, private = store.flag(Settings.PRIVATE_PHOTOS))
+                "$description · 边框 ${design.border.label}", shot, private = private)
             framed.recycle()
         }.onFailure { Log.w(TAG, "framed copy", it) }
     }
