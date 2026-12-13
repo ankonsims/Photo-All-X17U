@@ -30,8 +30,8 @@ android {
         applicationId = "org.photoall.film.x17u"
         minSdk = 29
         targetSdk = 36
-        versionCode = 144
-        versionName = "0.3.1-x17u"
+        versionCode = 145
+        versionName = "0.3.2-x17u"
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "PHOTO_DIR", "\"PhotoAll Film X17U\"")
         resValue("string", "app_label", "Photo All X17U")

@@ -39,6 +39,16 @@
 
 HyperOS 的 `DngCreator` 只接受像素阵列尺寸，写出来的是分块（tile）压缩格式。裁切后的 RAW 尺寸对不上，X17U 的处理是：先让 DngCreator 写一份同尺寸的全零图，取出它的标签，再把真实数据不压缩地追加在后面，重建一个单条带的 IFD0，并改写尺寸相关的标签。
 
+## 变焦环
+
+机身变焦环对应的输入设备 `focus_ring_bridge`（rotary encoder）对第三方 App 几乎不发事件。真正的数据源是光学位移传感器（Maxic mt350x，类型字符串 `xiaomi.sensor.optical_tracking`），普通 App 用 `SensorManager` 就能注册，不需要权限。
+
+- `values[0]` 是单次转动的计数，停手后会归零。按它算，每次停顿都会被当成往回转，焦段跳回起点。
+- `values[2]` 是连续位置，停顿后不归零，约 16 计数 / 度。X17U 用它的差值。
+- `values[4]` 是 0–360° 的角度。
+
+切换焦段和曝光补偿把转动累计成格，默认 15° 一格，反向转时清掉剩余的累计。焦段跨到另一个相机编号时，0.7 秒内多转的格数丢弃，等新相机打开。
+
 ## 调试广播
 
 仅 debug 构建有效：`adb shell am broadcast -a org.photoall.film.x17u.DEBUG`，常用参数：
