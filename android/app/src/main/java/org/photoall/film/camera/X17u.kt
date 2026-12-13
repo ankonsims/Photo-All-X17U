@@ -541,7 +541,9 @@ object X17u {
      */
     class DngOptics(private val out: java.io.OutputStream, private val focal: Float?, private val fNumber: Float?,
                     private val black: Double? = null, private val white: Long? = null,
-                    private val lensWhite: LensWhite? = null) : java.io.OutputStream() {
+                    private val lensWhite: LensWhite? = null,
+                    /** The image is the middle of the frame: its share of the width, and its size (see [cropShading]). */
+                    private val crop: Float = 1f, private val cropW: Int = 0, private val cropH: Int = 0) : java.io.OutputStream() {
         private val head = java.io.ByteArrayOutputStream(HEAD)
         private var passed = false
 
@@ -603,6 +605,9 @@ object X17u {
                             patched++
                         }
                         50717 -> if (white != null && count == 1L) { when (type) { 4 -> put32(e + 8, white); 3 -> put16(e + 8, white.toInt()) }; patched++ }
+                        51009 -> if (crop < 0.999f && u32(e + 8) + count <= d.size) {
+                            if (cropShading(d, u32(e + 8).toInt(), count.toInt(), crop, cropW, cropH)) patched++
+                        }
                         50728 -> if (type == 5 && count == 3L) neutralAt = u32(e + 8).toInt()
                         50964, 50965 -> if (type == 10 && count == 9L) {
                             val at = u32(e + 8).toInt()
@@ -635,6 +640,43 @@ object X17u {
         }
 
         private companion object { const val HEAD = 256 * 1024 }
+    }
+
+    /**
+     * The lens shading map of a DNG whose image is the middle [share] of the frame. The camera gives
+     * the map for the whole sensor, its corners 5x on the main lens; left as it is it was laid over the
+     * crop, and the corners of every 35 and 46 mm photo came out far too bright (a blue sky turned
+     * white there; found 2026-12-14). Each GainMap opcode in [d] at [at] is read again at the points the
+     * crop covers, in place (OpcodeList data is big-endian). False when there was none to change.
+     */
+    fun cropShading(d: ByteArray, at: Int, size: Int, share: Float, w: Int, h: Int): Boolean {
+        val b = java.nio.ByteBuffer.wrap(d).order(java.nio.ByteOrder.BIG_ENDIAN)
+        var p = at + 4
+        var done = 0
+        repeat(b.getInt(at).coerceIn(0, 64)) {
+            if (p + 16 > at + size) return@repeat
+            val id = b.getInt(p); val bytes = b.getInt(p + 12); val q = p + 16
+            p = q + bytes
+            if (id != 9 || bytes < 76 || p > at + size) return@repeat
+            val mv = b.getInt(q + 32); val mh = b.getInt(q + 36); val planes = b.getInt(q + 72)
+            val sv = b.getDouble(q + 40); val sh = b.getDouble(q + 48); val ov = b.getDouble(q + 56); val oh = b.getDouble(q + 64)
+            if (mv < 2 || mh < 2 || planes != 1 || sv <= 0 || sh <= 0 || 76 + 4L * mv * mh > bytes) return@repeat
+            val old = FloatArray(mv * mh) { k -> b.getFloat(q + 76 + 4 * k) }
+            for (v in 0 until mv) for (u in 0 until mh) {
+                val y = ((0.5 + (ov + v * sv - 0.5) * share - ov) / sv).coerceIn(0.0, mv - 1.0)
+                val x = ((0.5 + (oh + u * sh - 0.5) * share - oh) / sh).coerceIn(0.0, mh - 1.0)
+                val y0 = y.toInt().coerceAtMost(mv - 2); val x0 = x.toInt().coerceAtMost(mh - 2)
+                val fy = (y - y0).toFloat(); val fx = (x - x0).toFloat()
+                val top = old[y0 * mh + x0] * (1 - fx) + old[y0 * mh + x0 + 1] * fx
+                val bottom = old[(y0 + 1) * mh + x0] * (1 - fx) + old[(y0 + 1) * mh + x0 + 1] * fx
+                b.putFloat(q + 76 + 4 * (v * mh + u), top * (1 - fy) + bottom * fy)
+            }
+            // the area it covers: the image as it is now
+            if (w > 0 && h > 0) { b.putInt(q + 8, h); b.putInt(q + 12, w) }
+            done++
+        }
+        Log.i(TAG, "DNG shading map: $done planes read again for the middle %.3f".format(java.util.Locale.US, share))
+        return done > 0
     }
 
     /** Vendor keys set on every request (testing what Xiaomi's camera sets): name to Float, Int, Byte or ByteArray. */

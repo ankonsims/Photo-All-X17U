@@ -799,8 +799,7 @@ class ZslCamera(
                     runCatching { b.set(X17u.REMOSAIC, 0.toByte()) }
                 }
                 if (fullStill) {
-                    // the shading map is the whole sensor's: it would brighten the crop's corners
-                    b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_OFF)
+                    // (the shading map is the whole sensor's, asked for or not: cut to the crop in the DNG, X17u.cropShading)
                     if (teleAlone) {
                         runCatching { b.set(X17u.CURRENT_MODE, X17u.teleFullMode) }
                         X17u.teleRemosaic?.let { r -> runCatching { b.set(X17u.REMOSAIC, r.toByte()) } }
@@ -1004,7 +1003,8 @@ class ZslCamera(
                     creator.use { creator ->
                         creator.setOrientation(exifOrientation(orientation))
                         if (crop) {
-                            fun patched(o: java.io.OutputStream) = X17u.DngOptics(o, optics?.first, optics?.second, black = levels?.first, white = levels?.second)
+                            fun patched(o: java.io.OutputStream) = X17u.DngOptics(o, optics?.first, optics?.second, black = levels?.first, white = levels?.second,
+                                crop = cropW.toFloat() / f.width, cropW = cropW, cropH = cropH)
                             val pa = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)!!
                             val data = middleCrop(f, bits, cropW, cropH)
                             if (cropW == pa.width && cropH == pa.height) patched(out).use { creator.writeByteBuffer(it, Size(cropW, cropH), data, 0) }
