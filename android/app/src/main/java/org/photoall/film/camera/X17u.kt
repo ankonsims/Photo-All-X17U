@@ -232,6 +232,38 @@ object X17u {
     const val MAIN_DIRECT_FROM = 0.95f
     const val MAIN_DIRECT_TO = 3.3f
 
+    /**
+     * Past the telephoto's optical end (100 mm): camera 4 opened on its own, its lens group held at
+     * 4.30x by Xiaomi's zoom debug keys (without them it stays at 3.40 for a third-party app), and
+     * the still taken as the 50 MP frame (8160x6144, current_mode 1; Rawr's recipe). Its middle
+     * quarter is 8.6x (200 mm) at a real sensor pixel for every RAW pixel.
+     */
+    @Volatile var teleDirect = true
+    const val TELE_ID = "4"
+    const val TELE_DIRECT_FROM = 4.45f
+    const val TELE_END = 4.30f
+    /** Camera 4's own zoom ratio 1 is 3.2x of the main lens. */
+    const val TELE_BASE = 3.2f
+    /** The still's sensor mode for the full-size RAW, by camera. */
+    @Volatile var teleFullMode = 1
+    @Volatile var teleRemosaic: Int? = null
+    private val ZOOM_DEBUG = android.hardware.camera2.CaptureRequest.Key("xiaomi.zoomRatio.debug.zoomRatioDebugEnable", Int::class.javaObjectType)
+    private val ZOOM_CODE = android.hardware.camera2.CaptureRequest.Key("xiaomi.zoomRatio.debug.setZoomRatioCode", Float::class.javaObjectType)
+    fun holdTeleEnd(b: android.hardware.camera2.CaptureRequest.Builder) {
+        runCatching { b.set(ZOOM_DEBUG, 1) }.onFailure { Log.w(TAG, "zoom debug key", it) }
+        runCatching { b.set(ZOOM_CODE, TELE_END) }.onFailure { Log.w(TAG, "zoom code key", it) }
+    }
+
+    /** The front camera's photo from its RAW, through the same Camera2 session as the back ones. */
+    @Volatile var frontRaw = true
+    const val FRONT_ID = "1"
+    @Volatile var frontFull = true
+    /**
+     * Past this metered ISO a still keeps to the binned frame: twice where each full-size mode's
+     * gain ends (2026-12-14: main ISO 3188, telephoto 1280, front 398).
+     */
+    fun fullMaxIso(cameraId: String): Int = when (cameraId) { TELE_ID -> 2560; FRONT_ID -> 800; else -> 6400 }
+
     /** At 1x on the main camera, the still read in the sensor's 14-bit dual-gain mode ([DCG_MODE]). */
     @Volatile var dcg14 = true
     /** The main sensor's 14-bit binned mode (current_mode; 4 and 5 measured 14 bit, 2026-12-02). */
@@ -250,6 +282,8 @@ object X17u {
         if (!hiddenBack || id != "0" || Build.VERSION.SDK_INT < 28) return id
         if (mainDirect && zoom >= MAIN_DIRECT_FROM && zoom <= MAIN_DIRECT_TO &&
             runCatching { manager.getCameraCharacteristics(MAIN_ID) }.isSuccess) return MAIN_ID
+        if (teleDirect && fullRes && zoom >= TELE_DIRECT_FROM && Build.VERSION.SDK_INT >= 33 &&
+            runCatching { manager.getCameraCharacteristics(TELE_ID) }.isSuccess) return TELE_ID
         return runCatching {
             val mine = manager.getCameraCharacteristics(id).physicalCameraIds
             val hidden = manager.getCameraCharacteristics(HIDDEN_BACK)
@@ -417,9 +451,11 @@ object X17u {
      * strip, no compression, the size tags (ImageWidth/Length, ActiveArea, DefaultCropSize) w x h.
      */
     fun writeDngSized(creator: android.hardware.camera2.DngCreator, out: java.io.OutputStream,
-                      data: java.nio.ByteBuffer, w: Int, h: Int, paW: Int, paH: Int) {
+                      data: java.nio.ByteBuffer, w: Int, h: Int, paW: Int, paH: Int,
+                      patch: (java.io.OutputStream) -> java.io.OutputStream = { it }) {
         val bos = java.io.ByteArrayOutputStream(4 * 1024 * 1024)
-        creator.writeByteBuffer(bos, android.util.Size(paW, paH), java.nio.ByteBuffer.wrap(ByteArray(paW * paH * 2)), 0)
+        // the tags are corrected here, while they still sit at the front of the file
+        patch(bos).use { creator.writeByteBuffer(it, android.util.Size(paW, paH), java.nio.ByteBuffer.wrap(ByteArray(paW * paH * 2)), 0) }
         val d = bos.toByteArray()
         val little = d[0] == 'I'.code.toByte()
         fun u16(o: Int) = if (little) (d[o].toInt() and 255) or ((d[o + 1].toInt() and 255) shl 8) else ((d[o].toInt() and 255) shl 8) or (d[o + 1].toInt() and 255)
@@ -708,6 +744,11 @@ object X17u {
             if (intent.hasExtra("cropzoom")) cropZoom = intent.getFloatExtra("cropzoom", 0f).takeIf { it >= 1f }
             if (intent.hasExtra("keepdng")) keepDng = intent.getBooleanExtra("keepdng", false)
             if (intent.hasExtra("lensmatch")) lensMatch = intent.getBooleanExtra("lensmatch", false)
+            if (intent.hasExtra("frontraw")) frontRaw = intent.getBooleanExtra("frontraw", true)
+            if (intent.hasExtra("frontfull")) frontFull = intent.getBooleanExtra("frontfull", true)
+            if (intent.hasExtra("telemode")) teleFullMode = intent.getIntExtra("telemode", 1)
+            if (intent.hasExtra("teleremo")) teleRemosaic = intent.getIntExtra("teleremo", -1).takeIf { it >= 0 }
+            if (intent.hasExtra("teledirect")) teleDirect = intent.getBooleanExtra("teledirect", true)
             if (intent.hasExtra("cam5")) hiddenBack = intent.getBooleanExtra("cam5", true)
             if (intent.hasExtra("fallback")) noTeleFallback = !intent.getBooleanExtra("fallback", false)
             if (intent.hasExtra("rawsize")) rawOverride = intent.getStringExtra("rawsize")?.split('x')
@@ -759,7 +800,7 @@ object X17u {
         val active = if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
         val physical = if (Build.VERSION.SDK_INT >= 31 && active != null) result.physicalCameraTotalResults[active] else null
         val focal = "${(physical ?: result).get(CaptureResult.LENS_FOCAL_LENGTH)} f/${(physical ?: result).get(CaptureResult.LENS_APERTURE)}" +
-            " lensState ${(physical ?: result).get(CaptureResult.LENS_STATE)} iso ${(physical ?: result).get(CaptureResult.SENSOR_SENSITIVITY)}"
+            " fd ${(physical ?: result).get(CaptureResult.LENS_FOCUS_DISTANCE)} af ${result.get(CaptureResult.CONTROL_AF_STATE)} lensState ${(physical ?: result).get(CaptureResult.LENS_STATE)} iso ${(physical ?: result).get(CaptureResult.SENSOR_SENSITIVITY)}"
         val physCrop = if (Build.VERSION.SDK_INT >= 33) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_SENSOR_CROP_REGION) else null
         val rawCrop = if (Build.VERSION.SDK_INT >= 34) (physical?.get(CaptureResult.SCALER_RAW_CROP_REGION) ?: result.get(CaptureResult.SCALER_RAW_CROP_REGION)) else null
         val ratio = if (Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null

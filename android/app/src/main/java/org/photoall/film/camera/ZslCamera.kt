@@ -104,7 +104,13 @@ class ZslCamera(
             }, handler)
         } }
     // X17U (testing): the full-size RAW output (Rawr's recipe, see X17u.fullRes)
-    private val fullWanted = X17u.fullRes && Build.VERSION.SDK_INT >= 33 && cameraId == X17u.MAIN_ID
+    private val teleAlone = cameraId == X17u.TELE_ID
+    private val fullWanted = X17u.fullRes && Build.VERSION.SDK_INT >= 33 && (cameraId == X17u.MAIN_ID || teleAlone || (cameraId == X17u.FRONT_ID && X17u.frontFull))
+    /** The zoom as this camera counts it: the app's is against the main lens, camera 4's against 3.2x. */
+    private fun ownZoom(z: Float) = if (teleAlone) z / X17u.TELE_BASE else z
+    /** The zoom range in the app's terms. Camera 4 on its own: from 75 mm (camera 5 takes over there) to 400. */
+    val zoomRange: Pair<Float, Float>? get() = if (teleAlone) 3.4f to 17.2f else
+        if (Build.VERSION.SDK_INT >= 30) characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { it.lower to it.upper } else null
     // on a logical camera (5), the main camera (2) is the lens of the full-size output
     private val fullPhysical: String? = if (pinned == null && Build.VERSION.SDK_INT >= 28 &&
         characteristics.physicalCameraIds.contains(X17u.MAIN_ID)) X17u.MAIN_ID else null
@@ -564,7 +570,8 @@ class ZslCamera(
         b.set(CaptureRequest.CONTROL_AF_MODE,
             if (focusLocked) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         focusArea?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
-        if (Build.VERSION.SDK_INT >= 30) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        if (Build.VERSION.SDK_INT >= 30) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, ownZoom(zoom))
+        if (teleAlone) X17u.holdTeleEnd(b)
         // X17U (testing): Xiaomi's photo-mode zoom: ratio 1, a crop region and its own zoom key
         X17u.cropZoom?.let { z ->
             if (Build.VERSION.SDK_INT >= 30) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
@@ -577,6 +584,11 @@ class ZslCamera(
         // RAW frames for the merge: no noise reduction or sharpening they would not show anyway.
         b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
         exposure.fill(b) // exposure, white balance, tone curve, manual focus
+        // X17U comparison: both shots of a pair at one lens position
+        focusHold?.let {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+        }
         // X17U: a focal length asked of the lens (a test of the telephoto's optical zoom)
         focalLength?.let { b.set(CaptureRequest.LENS_FOCAL_LENGTH, it) }
         X17u.applyVendor(b, X17u.autoSession(cameraId))
@@ -658,6 +670,10 @@ class ZslCamera(
         zoom = ratio
         handler.post { repeat() }
     }
+
+    /** X17U comparison: the lens held at this focus distance (diopters), autofocus off; null: autofocus. */
+    @Volatile var focusHold: Float? = null
+        set(value) { field = value; handler.post { repeat() } }
 
     /** X17U: LENS_FOCAL_LENGTH for every request (null: the camera's own). */
     @Volatile var focalLength: Float? = null
@@ -766,7 +782,7 @@ class ZslCamera(
                 val b = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 // X17U: at 2x and above on the main camera, the full-size (50 MP) RAW, of which
                 // the middle quarter is the 2x frame at full resolution (Rawr's recipe)
-                fullStill = fullReader != null && zoom >= X17u.FULL_MIN_ZOOM
+                fullStill = fullFor(shotZoom)
                 if (fullStill) {
                     b.addTarget(fullReader!!.surface)
                     if (metering) b.addTarget(yuvReader!!.surface)
@@ -776,6 +792,7 @@ class ZslCamera(
                 }
                 blobReader?.let { b.addTarget(it.surface) }
                 settings(b)
+                if (Build.VERSION.SDK_INT >= 30 && X17u.cropZoom == null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, ownZoom(shotZoom))
                 if (!fullStill && X17u.dcgFor(exposure.live?.iso) && cameraId == X17u.MAIN_ID && !X17u.noRaw) {
                     // the main camera's 14-bit dual-gain binned mode for this frame only
                     runCatching { b.set(X17u.CURRENT_MODE, X17u.DCG_MODE) }
@@ -784,8 +801,13 @@ class ZslCamera(
                 if (fullStill) {
                     // the shading map is the whole sensor's: it would brighten the crop's corners
                     b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_OFF)
-                    runCatching { b.set(X17u.CURRENT_MODE, 0) }
-                    runCatching { b.set(X17u.REMOSAIC, 1.toByte()) }
+                    if (teleAlone) {
+                        runCatching { b.set(X17u.CURRENT_MODE, X17u.teleFullMode) }
+                        X17u.teleRemosaic?.let { r -> runCatching { b.set(X17u.REMOSAIC, r.toByte()) } }
+                    } else {
+                        runCatching { b.set(X17u.CURRENT_MODE, 0) }
+                        runCatching { b.set(X17u.REMOSAIC, 1.toByte()) }
+                    }
                 }
                 b.setTag(STILL_TAG)
                 s.capture(b.build(), resultCallback, handler)
@@ -798,8 +820,22 @@ class ZslCamera(
         }
     }
 
+    /**
+     * The zoom the button was pressed at: the still is asked for and cut by it, wherever the ring
+     * has gone by the time the frame is in (2026-12-13: a binned 23 mm frame was cut as a 46 mm one).
+     */
+    @Volatile private var shotZoom = 1f
+
+    /**
+     * The full-size still for this zoom: not where the meter asks for far more gain than its sensor
+     * mode has (it tops out early and the rest is digital): there the binned frame's larger pixels win.
+     */
+    private fun fullFor(z: Float): Boolean = fullReader != null && z >= X17u.FULL_MIN_ZOOM &&
+        (exposure.live?.iso ?: 0) <= X17u.fullMaxIso(cameraId)
+
     fun shoot(frames: Int, long: Exposure?, orientationDegrees: Int, taken: () -> Unit, done: (Shot?) -> Unit) {
-        if (onDemand || (fullReader != null && zoom >= X17u.FULL_MIN_ZOOM)) return shootStill(orientationDegrees, taken, done)
+        shotZoom = zoom
+        if (onDemand || fullFor(shotZoom)) return shootStill(orientationDegrees, taken, done)
         handler.post {
             pendingTaken = taken
             val taken = ring.toList().takeLast(frames).reversed()
@@ -852,6 +888,7 @@ class ZslCamera(
     private fun finish(long: Image?) {
         val done = pending ?: return
         pending = null
+        val zoom = shotZoom // not the ring's position now
         val frames = pendingFrames + listOfNotNull(long)
         pendingFrames = emptyList()
         // X17U: an incomplete RAW (written only partly, the photo came out grey): take it again, once
@@ -876,11 +913,13 @@ class ZslCamera(
         val orientation = pendingOrientation
         val exposures = FloatArray(frames.size)
         // X17U: the lens the reference came from, its own result, and how much of it the view showed
-        val refSource = sourceOf[frames.first().timestamp] ?: pinned
+        val refSource = sourceOf[frames.first().timestamp] ?: pinned ?: cameraId.takeIf { teleAlone }
         val refPhysical = if (refSource != null && Build.VERSION.SDK_INT >= 31) reference.physicalCameraTotalResults[refSource] else null
         // a locked lens: the zoom crops its other streams (not the RAW) around the middle, by the
         // zoom itself (1 = the whole lens); against the RAW's own region (in-sensor zoom)
-        val viewShare = if (pinned != null) runCatching {
+        val viewShare = if (pinned == null && refSource == null && (cameraId == X17u.MAIN_ID || cameraId == X17u.FRONT_ID)) {
+            (1f / maxOf(1f, zoom)).coerceIn(0.05f, 1f) // one lens, its whole frame: the zoom itself
+        } else if (pinned != null) runCatching {
             val array = streamChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
             val raw = (if (Build.VERSION.SDK_INT >= 34) refPhysical?.get(CaptureResult.SCALER_RAW_CROP_REGION)
                 ?: reference.get(CaptureResult.SCALER_RAW_CROP_REGION) else null)?.takeIf { it.width() > 0 }
@@ -891,7 +930,7 @@ class ZslCamera(
             val preview = lastPreview?.takeIf { p ->
                 (Build.VERSION.SDK_INT < 29 || refSource == null ||
                     p.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) == refSource) &&
-                    (Build.VERSION.SDK_INT < 30 || abs((p.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: zoom) - zoom) < 0.01f)
+                    (Build.VERSION.SDK_INT < 30 || abs((p.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: ownZoom(zoom)) - ownZoom(zoom)) < 0.01f)
             }
             X17u.viewShare(preview ?: reference, refSource, characteristics) { physicalCharacteristics(it) }
         }.getOrDefault(1f).let { share ->
@@ -918,7 +957,8 @@ class ZslCamera(
         // X17U: a full-size frame is written as its middle quarter: the view's share of that
         val fullFrame = fullReader != null && frames.first().width == fullSize.width
         // the full-size frame is cut to the zoom (up to 2x, where it is the pixel-array size)
-        val cropFactor = zoom.coerceIn(1f, 2f)
+        // (the telephoto's is its optical ratio over the zoom)
+        val cropFactor = if (teleAlone) (1f / viewShare).coerceIn(1f, 4f).let { if (abs(it - 2f) < 0.02f) 2f else it } else zoom.coerceIn(1f, 2f)
         val cropW = (frames.first().width / cropFactor).toInt() / 2 * 2
         val cropH = (cropW.toLong() * frames.first().height / frames.first().width).toInt() / 2 * 2
         val shareOut = if (fullFrame) (viewShare * frames.first().width / cropW).coerceAtMost(1f) else viewShare
@@ -930,7 +970,7 @@ class ZslCamera(
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             exposures[i] = (time.toDouble() * iso).toFloat() // the RAW sees no post-RAW boost
             // a frame from one lens of the logical camera: that lens's calibration and result
-            val source = sourceOf[f.timestamp] ?: pinned
+            val source = sourceOf[f.timestamp] ?: pinned ?: cameraId.takeIf { teleAlone }
             val chars = source?.let { physicalCharacteristics(it) } ?: characteristics
             val physical = if (source != null && Build.VERSION.SDK_INT >= 31) result.physicalCameraTotalResults[source] else null
             writers.submit<NativeDng?> {
@@ -963,11 +1003,12 @@ class ZslCamera(
                     val lensWhite = X17u.lensWhite(source ?: cameraId)
                     creator.use { creator ->
                         creator.setOrientation(exifOrientation(orientation))
-                        if (crop) X17u.DngOptics(out, optics?.first, optics?.second, black = levels?.first, white = levels?.second).use { patch ->
+                        if (crop) {
+                            fun patched(o: java.io.OutputStream) = X17u.DngOptics(o, optics?.first, optics?.second, black = levels?.first, white = levels?.second)
                             val pa = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)!!
                             val data = middleCrop(f, bits, cropW, cropH)
-                            if (cropW == pa.width && cropH == pa.height) creator.writeByteBuffer(patch, Size(cropW, cropH), data, 0)
-                            else X17u.writeDngSized(creator, patch, data, cropW, cropH, pa.width, pa.height)
+                            if (cropW == pa.width && cropH == pa.height) patched(out).use { creator.writeByteBuffer(it, Size(cropW, cropH), data, 0) }
+                            else X17u.writeDngSized(creator, out, data, cropW, cropH, pa.width, pa.height) { patched(it) }
                         } else if (optics == null && levels == null && lensWhite == null) creator.writeImage(out, f)
                         else X17u.DngOptics(out, optics?.first, optics?.second,
                                 black = levels?.first, white = levels?.second, lensWhite = lensWhite).use { patch ->

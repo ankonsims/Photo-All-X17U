@@ -3346,7 +3346,9 @@ class CameraActivity : ComponentActivity() {
         // X17U: a logical camera giving RAW from every lens goes through the Camera2 session,
         // which takes it (CameraX's RAW capture stays on the main lens)
         return store.flag(Settings.HDR) || rawByCamera2() ||
-            (!front && provider?.let { multiRawCapable(mainCamera(lenses(it))) } == true)
+            (!front && provider?.let { multiRawCapable(mainCamera(lenses(it))) } == true) ||
+            // X17U: the front camera's RAW too (CameraX asks it for a JPEG)
+            (front && X17u.frontRaw)
     }
 
     /**
@@ -4143,7 +4145,9 @@ class CameraActivity : ComponentActivity() {
                 // X17U: a focal length just past the telephoto's optical end (100 at 4.30): the end
                 // itself, the lens's whole frame, rather than a few percent of crop
                 val z = b.zoom * r / b.ratio
-                LensOption(b.camera, if (b.physicalId == "4" && z > 4.30f && z < 4.6f) 4.30f else z, r)
+                LensOption(b.camera, if (b.physicalId == "4" && z > 4.30f && z < 4.6f) 4.30f
+                    // and one at twice it (200): the 50 MP frame's middle quarter exactly
+                    else if (b.physicalId == "4" && z > 8.4f && z < 9.4f) 2 * X17u.TELE_END else z, r)
             }
         }
     }
@@ -4489,8 +4493,8 @@ class CameraActivity : ComponentActivity() {
     private fun zoomNow(): Triple<Float, Float, Float>? {
         zsl?.let { session ->
             // Android 11+ only (CONTROL_ZOOM_RATIO); before it the session does not zoom
-            val range = if (android.os.Build.VERSION.SDK_INT >= 30) session.characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
-            return Triple(session.zoom, range?.lower ?: 1f, range?.upper ?: 1f)
+            val range = session.zoomRange
+            return Triple(session.zoom, range?.first ?: 1f, range?.second ?: 1f)
         }
         val state = camera?.cameraInfo?.zoomState?.value ?: return null
         return Triple(state.zoomRatio, state.minZoomRatio, state.maxZoomRatio)
@@ -4681,9 +4685,13 @@ class CameraActivity : ComponentActivity() {
         if (i.hasExtra("focal")) zsl?.focalLength = i.getFloatExtra("focal", 0f).takeIf { it > 0f }
         if (i.hasExtra("ring")) onRingTurn(i.getFloatExtra("ring", 1f))
         if (i.hasExtra("multi") || i.hasExtra("cropped") || i.hasExtra("pin") || i.hasExtra("trust") || i.hasExtra("insensor") ||
-            i.hasExtra("openid") || i.hasExtra("skey") || i.hasExtra("sdel") || i.hasExtra("sclear") || i.hasExtra("opmode") || i.hasExtra("rawsize") || i.hasExtra("cam5") || i.hasExtra("fallback") || i.hasExtra("noraw") || i.hasExtra("isz") || i.hasExtra("blob") || i.hasExtra("xmsizes") || i.hasExtra("zslring") || i.hasExtra("fullres")) bindCamera()
+            i.hasExtra("openid") || i.hasExtra("skey") || i.hasExtra("sdel") || i.hasExtra("sclear") || i.hasExtra("opmode") || i.hasExtra("rawsize") || i.hasExtra("cam5") || i.hasExtra("fallback") || i.hasExtra("noraw") || i.hasExtra("isz") || i.hasExtra("blob") || i.hasExtra("xmsizes") || i.hasExtra("zslring") || i.hasExtra("fullres") || i.hasExtra("teledirect")) bindCamera()
         // vendor keys: on the next request
         if (i.hasExtra("vkey") || i.hasExtra("vdel") || i.hasExtra("vclear")) zsl?.let { it.zoomTo(it.zoom) }
+        if (i.getBooleanExtra("flip", false)) flipFacing()
+        // focus (diopters, negative: back to autofocus) and exposure held: --ef fd 1.1 --ei hiso 320 --el hns 50000000 (hiso 0: released)
+        if (i.hasExtra("fd")) zsl?.focusHold = i.getFloatExtra("fd", -1f).takeIf { it >= 0f }
+        if (i.hasExtra("hiso")) i.getIntExtra("hiso", 0).let { iso -> if (iso > 0) exposure?.hold(Exposure(i.getLongExtra("hns", 10_000_000L), iso)) else exposure?.release() }
         if (i.getBooleanExtra("shoot", false)) takePicture()
         if (i.getBooleanExtra("fullshot", false)) zsl?.fullShot()
         // a setting changed (--es setk app.ringmode --ef setv 1)
@@ -4749,9 +4757,9 @@ class CameraActivity : ComponentActivity() {
     private fun zoomBy(factor: Float) {
         zsl?.let { session ->
             // Android 11+ only (CONTROL_ZOOM_RATIO); before it the session does not zoom
-            val range = if (android.os.Build.VERSION.SDK_INT >= 30) session.characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
-            val lo = range?.lower ?: 1f
-            val hi = range?.upper ?: 1f
+            val range = session.zoomRange
+            val lo = range?.first ?: 1f
+            val hi = range?.second ?: 1f
             session.zoomTo((session.zoom * factor).coerceIn(lo, hi))
             updateZoom()
             return
