@@ -26,6 +26,9 @@ object Presets {
         Settings.HDR, Settings.HDR_FRAMES, Settings.HDR_UNDER, Settings.HDR_LONG, Settings.HDR_TONE,
         Settings.FLASH, Settings.FLICKER, Settings.GUIDES, Settings.HISTOGRAM, Settings.PEAKING,
         Settings.FOCUS, Settings.FOCUS_DISTANCE,
+        // X17U: what the ring, the grip and the screen do is the phone's, not a look's
+        Settings.RING_MODE, Settings.RING_STEP, Settings.AUTO_ROTATE, Settings.SWIPE_PRESETS,
+        Settings.GRIP_DIAL, Settings.GRIP_DIAL_REVERSED, Settings.GRIP_SHOW,
     )
 
     /** The parts a preset may hold, in the order they are offered. */

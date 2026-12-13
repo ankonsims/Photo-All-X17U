@@ -4631,6 +4631,11 @@ class CameraActivity : ComponentActivity() {
             }
             return
         }
+        runZoom(factor)
+    }
+
+    /** The zoom moved by [factor] with the ruler showing (the ring's continuous mode, the grip's lever held). */
+    private fun runZoom(factor: Float) {
         if (zoomBar.visibility != View.VISIBLE || zoomBar.alpha < 0.5f) { if (!beginZoomBar()) return }
         val z = (zoomBar.zoom * factor).coerceIn(zoomBar.lo, zoomBar.hi)
         if (z == zoomBar.zoom) return
@@ -4666,12 +4671,57 @@ class CameraActivity : ComponentActivity() {
         status.text = "${focalOf(options[next].ratio)} mm"
     }
 
+    // ===== the photography grip ===================================================================
+
+    private var grip: Grip? = null
+    private val gripActions = object : Grip.Actions {
+        override fun shutter() { if (!isFinishing && hasWindowFocus()) takePicture() }
+
+        /** Half way down: focus once in the middle (or where the last tap was) and hold it; let go: as before. */
+        override fun halfPress(down: Boolean) {
+            if (focusMode() == 2) return // manual focus stays the user's
+            if (down) focusAt(viewfinder.width / 2f, viewfinder.height / 2f, lock = true)
+            else if (focusMode() == 0) {
+                // after the shot has its frame: the lens is the frame's until then
+                main.postDelayed({
+                    if (capturing) { halfPress(false); return@postDelayed }
+                    camera?.cameraControl?.cancelFocusAndMetering()
+                    zsl?.let { it.focusArea = null; it.unlockFocus() }
+                    overlay.hideFocus()
+                }, 250)
+            }
+        }
+
+        override fun zoomStep(dir: Int) = if (pickerOpen) Unit else stepFocal(dir)
+        override fun zoomRun(factor: Float) { if (!pickerOpen && !isFinishing) runZoom(factor) }
+        override fun zoomEnd() { main.removeCallbacks(ringIdle); endZoomBar() }
+
+        override fun dial(dir: Int) {
+            val d = if (store.flag(Settings.GRIP_DIAL_REVERSED)) -dir else dir
+            when (store[Settings.GRIP_DIAL].toInt()) {
+                0 -> changeEv(d)
+                1 -> if (!pickerOpen) stepFocal(d)
+                2 -> stepPreset(d)
+            }
+        }
+
+        override fun seen(text: String) { if (store.flag(Settings.GRIP_SHOW)) status.text = "手柄：$text" }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        grip?.key(event) == true || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean =
+        grip?.scroll(event) == true || super.dispatchGenericMotionEvent(event)
+
     private fun startX17u() {
+        grip = Grip(this, gripActions).also { it.start() }
         ring = X17u.Ring(this) { onRingTurn(it) }.takeIf { it.start() }
         debugReceiver = X17u.Debug(this) { i -> main.post { onDebug(i) } }.also { it.register() }
     }
 
     private fun stopX17u() {
+        grip?.stop(); grip = null
         ring?.stop(); ring = null
         debugReceiver?.unregister(); debugReceiver = null
         main.removeCallbacks(ringIdle)
@@ -4689,6 +4739,18 @@ class CameraActivity : ComponentActivity() {
         // vendor keys: on the next request
         if (i.hasExtra("vkey") || i.hasExtra("vdel") || i.hasExtra("vclear")) zsl?.let { it.zoomTo(it.zoom) }
         if (i.getBooleanExtra("flip", false)) flipFacing()
+        // a grip's key or dial made up: --ei key 27 --ei act 0 (0 down, 1 up); --ef dial 1
+        if (i.hasExtra("key")) i.getIntExtra("act", 0).let { act -> // 2: a short press
+            for (one in if (act == 2) listOf(0, 1) else listOf(act)) dispatchKeyEvent(android.view.KeyEvent(one, i.getIntExtra("key", 0)))
+        }
+        if (i.hasExtra("dial")) {
+            val props = arrayOf(android.view.MotionEvent.PointerProperties().apply { id = 0 })
+            val coords = arrayOf(android.view.MotionEvent.PointerCoords().apply { setAxisValue(android.view.MotionEvent.AXIS_SCROLL, i.getFloatExtra("dial", 1f)) })
+            val now = android.os.SystemClock.uptimeMillis()
+            val e = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_SCROLL, 1, props, coords, 0, 0, 1f, 1f, 0, 0,
+                android.view.InputDevice.SOURCE_ROTARY_ENCODER, 0)
+            dispatchGenericMotionEvent(e); e.recycle()
+        }
         // focus (diopters, negative: back to autofocus) and exposure held: --ef fd 1.1 --ei hiso 320 --el hns 50000000 (hiso 0: released)
         if (i.hasExtra("fd")) zsl?.focusHold = i.getFloatExtra("fd", -1f).takeIf { it >= 0f }
         if (i.hasExtra("hiso")) i.getIntExtra("hiso", 0).let { iso -> if (iso > 0) exposure?.hold(Exposure(i.getLongExtra("hns", 10_000_000L), iso)) else exposure?.release() }
