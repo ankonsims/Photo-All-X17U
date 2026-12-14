@@ -5547,7 +5547,7 @@ class CameraActivity : ComponentActivity() {
                     Photos.saveDng(this@CameraActivity, file, "FILM_$stamp.dng", store.flag(Settings.PRIVATE_PHOTOS))
                     file.delete()
                 }
-                val kind = (if (!hdr) "RAW · Camera2" else "HDR 零延迟 ${shot.dngs.size} 帧" + if (shot.long) "（含长曝光）" else "")
+                val kind = (if (!hdr) (if (shot.dngs.size > 1) "RAW · ${shot.dngs.size} 张合成" else "RAW · Camera2") else "HDR 零延迟 ${shot.dngs.size} 帧" + if (shot.long) "（含长曝光）" else "")
                 finish(stamp, recipe, quality, kind, info, log) {
                     try {
                         try {

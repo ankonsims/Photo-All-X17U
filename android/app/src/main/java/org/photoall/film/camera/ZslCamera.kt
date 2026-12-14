@@ -119,11 +119,12 @@ class ZslCamera(
     @Volatile private var fullResult: TotalCaptureResult? = null
     @Volatile private var fullImage: android.media.Image? = null
     private val fullReader: ImageReader? by lazy { if (!fullWanted) null else
-        ImageReader.newInstance(fullSize.width, fullSize.height, ImageFormat.RAW_SENSOR, 2, X17u.FULL_USAGE).apply {
+        ImageReader.newInstance(fullSize.width, fullSize.height, ImageFormat.RAW_SENSOR, if (teleAlone) 9 else 2, X17u.FULL_USAGE).apply {
             setOnImageAvailableListener({ r ->
                 val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 Log.i(X17u.TAG, "full frame mode ${X17u.probeMode} remosaic ${X17u.probeRemosaic}: ${X17u.imageStats(img)}")
-                if (fullStill && pending != null && stillImage == null) { stillImage = img; takeStill() }
+                if (fullStill && pending != null && burstWanted > 1) { burst.addLast(img); takeBurst(false) }
+                else if (fullStill && pending != null && stillImage == null) { stillImage = img; takeStill() }
                 else { fullImage?.close(); fullImage = img; writeFull() }
             }, handler)
         } }
@@ -534,6 +535,7 @@ class ZslCamera(
             if (request.tag == LONG_TAG) longWanted = ts
             takeLong()
             takeStill()
+            takeBurst(false)
             watchFocus(result)
         }
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
@@ -771,9 +773,25 @@ class ZslCamera(
     @Volatile private var fullStill = false
     private var stillResult = -1L
 
+    // Handler thread: a burst of full-size stills (200 mm), the first the reference. Done with all of
+    // them in, or with what there is when [late].
+    private val burst = ArrayDeque<Image>()
+    private var burstWanted = 1
+    private fun takeBurst(late: Boolean) {
+        if (pending == null || burstWanted <= 1) return
+        val ready = burst.filter { results[it.timestamp] != null }
+        if (ready.size < burstWanted && !(late && ready.isNotEmpty())) return
+        burst.filter { it !in ready }.forEach { it.close() }
+        burst.clear()
+        Log.i(X17u.TAG, "burst: ${ready.size} of $burstWanted full-size frames")
+        burstWanted = 1
+        pendingFrames = ready
+        finish(null)
+    }
+
     // Handler thread: the still's frame and its result both in: the shot.
     private fun takeStill() {
-        if ((!onDemand && !fullStill) || pending == null) return
+        if ((!onDemand && !fullStill) || pending == null || burstWanted > 1) return
         val image = stillImage ?: return
         // on demand the RAW stream is fed by the still request alone: its result is this
         // frame's even where the timestamps differ (a HAL that stamps them apart)
@@ -791,6 +809,7 @@ class ZslCamera(
         val done = pending ?: return
         pending = null
         if (fullStill) leaveFullMode()
+        burst.forEach { it.close() }; burst.clear(); burstWanted = 1
         stillError = why
         stillTimedOut = timeout
         stillImage?.close(); stillImage = null
@@ -851,8 +870,21 @@ class ZslCamera(
                     }
                 }
                 b.setTag(STILL_TAG)
-                s.capture(b.build(), resultCallback, handler)
+                burst.forEach { it.close() }; burst.clear()
+                burstWanted = if (fullStill && teleAlone) X17u.teleBurst else 1
                 val ms = (exposure.live?.timeNs ?: 50_000_000L) / 1_000_000
+                if (burstWanted > 1) {
+                    // one exposure for all of them: the merge wants equal frames
+                    val live = exposure.live
+                    if (live != null && exposure.held == null && exposure.manual == null) {
+                        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, live.timeNs)
+                        b.set(CaptureRequest.SENSOR_SENSITIVITY, live.iso)
+                    }
+                    val one = b.build()
+                    s.captureBurst(List(burstWanted) { one }, resultCallback, handler)
+                    handler.postDelayed({ if (pending === done) takeBurst(true) }, 1500 + burstWanted * (100 + ms))
+                } else s.capture(b.build(), resultCallback, handler)
                 handler.postDelayed({ if (pending === done) stillFailed("相机 ${5000 + 3 * ms} ms 内没有交回 RAW", timeout = true) }, 5000 + 3 * ms)
             } catch (e: Exception) {
                 Log.w(TAG, "still RAW", e)
@@ -1028,7 +1060,8 @@ class ZslCamera(
                     // or 14-bit values in the ordinary layout (photo mode 0x8001): only the levels
                     val wide = bits == null && runCatching { X17u.wide14(f) }.getOrDefault(false)
                     if (bits != null) Log.i(X17u.TAG, "frame $i: packed RAW$bits (${f.width}x${f.height}), unpacking")
-                    val crop = fullReader != null && f.width == fullSize.width
+                    val full = fullReader != null && f.width == fullSize.width
+                    val crop = full
                     if (wide) Log.i(X17u.TAG, "frame $i: 14-bit RAW16 (${f.width}x${f.height}), levels 1024/16383")
                     // a dark 14-bit frame (black 1024, little above it) that the bright-sample test above
                     // misses: the result says 14-bit levels and almost nothing lies under 900. Without its
@@ -1047,7 +1080,8 @@ class ZslCamera(
                         creator.setOrientation(exifOrientation(orientation))
                         if (crop) {
                             fun patched(o: java.io.OutputStream) = X17u.DngOptics(o, optics?.first, optics?.second, black = levels?.first, white = levels?.second,
-                                crop = cropW.toFloat() / f.width, cropW = cropW, cropH = cropH)
+                                crop = cropW.toFloat() / f.width, cropW = cropW, cropH = cropH,
+                                noise = if (full && teleAlone) X17u.TELE_FULL_NOISE else 1.0)
                             val pa = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)!!
                             val data = middleCrop(f, bits, cropW, cropH)
                             if (cropW == pa.width && cropH == pa.height) patched(out).use { creator.writeByteBuffer(it, Size(cropW, cropH), data, 0) }
@@ -1116,6 +1150,7 @@ class ZslCamera(
             ring.forEach { runCatching { it.close() } }
             ring.clear()
             pendingFrames.forEach { runCatching { it.close() } }
+            burst.forEach { runCatching { it.close() } }; burst.clear()
             longFrame?.close()
             rawReader?.close()
             multiReader?.close()

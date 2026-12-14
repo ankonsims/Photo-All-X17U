@@ -244,6 +244,14 @@ object X17u {
     const val TELE_END = 4.30f
     /** Camera 4's own zoom ratio 1 is 3.2x of the main lens. */
     const val TELE_BASE = 3.2f
+    /**
+     * The telephoto's 50 MP pixels are a quarter of the binned ones, and four times as noisy at the same
+     * ISO (4.13 in green from two still frames, 2026-12-14); the capture result still gives the binned
+     * noise. The merge took the rest for movement and hardly merged. (The main camera's agrees as it is.)
+     */
+    const val TELE_FULL_NOISE = 4.1
+    /** Frames taken for one 200 mm photo and merged by the engine: small pixels far from the light. 1: single. */
+    @Volatile var teleBurst = 6
     /** The still's sensor mode for the full-size RAW, by camera. */
     @Volatile var teleFullMode = 1
     @Volatile var teleRemosaic: Int? = null
@@ -260,9 +268,10 @@ object X17u {
     @Volatile var frontFull = true
     /**
      * Past this metered ISO a still keeps to the binned frame: twice where each full-size mode's
-     * gain ends (2026-12-14: main ISO 3188, telephoto 1280, front 398).
+     * gain ends (2026-12-14: main ISO 3188, telephoto 1280, front 398). The telephoto's merged burst
+     * beat one binned frame on small print up to about 8000, and was blotchy at 12000.
      */
-    fun fullMaxIso(cameraId: String): Int = when (cameraId) { TELE_ID -> 2560; FRONT_ID -> 800; else -> 6400 }
+    fun fullMaxIso(cameraId: String): Int = when (cameraId) { TELE_ID -> if (teleBurst > 1) 8000 else 2560; FRONT_ID -> 800; else -> 6400 }
 
     /** At 1x on the main camera, the still read in the sensor's 14-bit dual-gain mode ([DCG_MODE]). */
     @Volatile var dcg14 = true
@@ -543,7 +552,9 @@ object X17u {
                     private val black: Double? = null, private val white: Long? = null,
                     private val lensWhite: LensWhite? = null,
                     /** The image is the middle of the frame: its share of the width, and its size (see [cropShading]). */
-                    private val crop: Float = 1f, private val cropW: Int = 0, private val cropH: Int = 0) : java.io.OutputStream() {
+                    private val crop: Float = 1f, private val cropW: Int = 0, private val cropH: Int = 0,
+                    /** The NoiseProfile times this: the camera gives the binned pixels' for a full-size frame. */
+                    private val noise: Double = 1.0) : java.io.OutputStream() {
         private val head = java.io.ByteArrayOutputStream(HEAD)
         private var passed = false
 
@@ -607,6 +618,12 @@ object X17u {
                         50717 -> if (white != null && count == 1L) { when (type) { 4 -> put32(e + 8, white); 3 -> put16(e + 8, white.toInt()) }; patched++ }
                         51009 -> if (crop < 0.999f && u32(e + 8) + count <= d.size) {
                             if (cropShading(d, u32(e + 8).toInt(), count.toInt(), crop, cropW, cropH)) patched++
+                        }
+                        51041 -> if (noise != 1.0 && type == 12 && u32(e + 8) + 8 * count <= d.size) {
+                            val order = if (little) java.nio.ByteOrder.LITTLE_ENDIAN else java.nio.ByteOrder.BIG_ENDIAN
+                            val b = java.nio.ByteBuffer.wrap(d).order(order)
+                            for (k in 0 until count.toInt()) { val o = u32(e + 8).toInt() + 8 * k; b.putDouble(o, b.getDouble(o) * noise) }
+                            patched++
                         }
                         50728 -> if (type == 5 && count == 3L) neutralAt = u32(e + 8).toInt()
                         50964, 50965 -> if (type == 10 && count == 9L) {
@@ -790,6 +807,7 @@ object X17u {
             if (intent.hasExtra("frontfull")) frontFull = intent.getBooleanExtra("frontfull", true)
             if (intent.hasExtra("telemode")) teleFullMode = intent.getIntExtra("telemode", 1)
             if (intent.hasExtra("teleremo")) teleRemosaic = intent.getIntExtra("teleremo", -1).takeIf { it >= 0 }
+            if (intent.hasExtra("teleburst")) teleBurst = intent.getIntExtra("teleburst", 6).coerceIn(1, 8)
             if (intent.hasExtra("teledirect")) teleDirect = intent.getBooleanExtra("teledirect", true)
             if (intent.hasExtra("cam5")) hiddenBack = intent.getBooleanExtra("cam5", true)
             if (intent.hasExtra("fallback")) noTeleFallback = !intent.getBooleanExtra("fallback", false)
