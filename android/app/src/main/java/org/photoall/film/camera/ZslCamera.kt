@@ -524,7 +524,7 @@ class ZslCamera(
             if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { activePhysical = it }
             // X17U: the last preview frame's result: its crop says what the viewfinder shows (a
             // still's result on the 17 Ultra's telephoto gives the crop as if the lens were 1x)
-            if (request.tag != STILL_TAG && request.tag != LONG_TAG) lastPreview = result
+            if (request.tag != STILL_TAG && request.tag != LONG_TAG) { lastPreview = result; watchMode(result) }
             if (X17u.probe && (now - lastProbe >= 300 || request.tag == STILL_TAG)) {
                 lastProbe = now
                 Log.i(X17u.TAG, (if (request.tag == STILL_TAG) "STILL " else "") + X17u.probeLine(zoom, result))
@@ -548,6 +548,36 @@ class ZslCamera(
         }
     }
 
+    /**
+     * After a full-size still the sensor stays in its full-size mode, viewfinder and all, until another
+     * mode is asked for. Autofocus reads wrong there (the telephoto settled at 0.36 dioptres on a subject
+     * at 0.22 and called it focused: every shot after the first was blurred; 2026-12-14), and its gain ends
+     * two stops early. So the viewfinder's own mode is asked for again until a frame reports it.
+     */
+    private var viewMode: Int? = null    // the mode the viewfinder ran in before the still
+    private var askMode: Int? = null     // asked for on the repeating request until it is back
+    private var askedSince = 0L
+
+    // Handler thread, for each viewfinder frame.
+    private fun watchMode(result: TotalCaptureResult) {
+        if (fullReader == null) return
+        val mode = X17u.sensorMode(result) ?: return
+        val wanted = askMode
+        if (wanted == null) { if (mode != X17u.fullMode(cameraId)) viewMode = mode; return }
+        val waited = android.os.SystemClock.uptimeMillis() - askedSince
+        if (mode == wanted || waited > 3000) {
+            Log.i(X17u.TAG, "sensor mode $mode after the still (asked $wanted, $waited ms)")
+            askMode = null
+            repeat()
+        }
+    }
+
+    private fun leaveFullMode() {
+        askMode = viewMode ?: return
+        askedSince = android.os.SystemClock.uptimeMillis()
+        repeat()
+    }
+
     // Handler thread: (re)start the repeating request with the current settings.
     private fun repeat() {
         val camera = device ?: return
@@ -558,6 +588,7 @@ class ZslCamera(
             if (metering) b.addTarget(yuvReader!!.surface)
             if (!onDemand && !X17u.noRaw) b.addTarget(rawSurface)
             settings(b)
+            askMode?.let { m -> runCatching { b.set(X17u.CURRENT_MODE, m) } }
             s.setRepeatingRequest(b.build(), resultCallback, handler)
             restarts++
         } catch (e: Exception) {
@@ -759,6 +790,7 @@ class ZslCamera(
     private fun stillFailed(why: String, timeout: Boolean = false) {
         val done = pending ?: return
         pending = null
+        if (fullStill) leaveFullMode()
         stillError = why
         stillTimedOut = timeout
         stillImage?.close(); stillImage = null
@@ -799,6 +831,16 @@ class ZslCamera(
                     runCatching { b.set(X17u.REMOSAIC, 0.toByte()) }
                 }
                 if (fullStill) {
+                    // the lens held where the viewfinder has it focused: autofocus goes on reading in the
+                    // full-size mode and moved it during the exposure
+                    if (focusHold == null && exposure.focusDiopters == null) lastPreview?.let { p ->
+                        val at = p.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                        val af = p.get(CaptureResult.CONTROL_AF_STATE)
+                        if (at != null && at > 0f && (af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)) {
+                            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, at)
+                        }
+                    }
                     // (the shading map is the whole sensor's, asked for or not: cut to the crop in the DNG, X17u.cropShading)
                     if (teleAlone) {
                         runCatching { b.set(X17u.CURRENT_MODE, X17u.teleFullMode) }
@@ -887,6 +929,7 @@ class ZslCamera(
     private fun finish(long: Image?) {
         val done = pending ?: return
         pending = null
+        if (fullStill) leaveFullMode()
         val zoom = shotZoom // not the ring's position now
         val frames = pendingFrames + listOfNotNull(long)
         pendingFrames = emptyList()

@@ -837,6 +837,12 @@ object X17u {
         fun unregister() = runCatching { context.unregisterReceiver(this) }
     }
 
+    private val MODE_NOW = CaptureResult.Key("org.codeaurora.qcamera3.sensor_meta_data.current_mode", Int::class.javaObjectType)
+    /** The sensor mode a frame was read in (the index in the camera's SensorModeTable), where it is reported. */
+    fun sensorMode(result: CaptureResult): Int? = runCatching { result.get(MODE_NOW) }.getOrNull()
+    /** The full-size mode of a camera's stills. */
+    fun fullMode(cameraId: String): Int = if (cameraId == TELE_ID) teleFullMode else 0
+
     /** One line of what the camera did with the zoom: the lens, its focal length and the crops. */
     fun probeLine(zoom: Float, result: TotalCaptureResult): String {
         val active = if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
@@ -848,7 +854,8 @@ object X17u {
         val ratio = if (Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null
         val opt = runCatching { "opt %s→%s st %s".format(java.util.Locale.US, (physical ?: result).get(OPT_CURRENT) ?: result.get(OPT_CURRENT),
             (physical ?: result).get(OPT_TARGET) ?: result.get(OPT_TARGET), (physical ?: result).get(OPT_STATE) ?: result.get(OPT_STATE)) }.getOrDefault("opt ?")
-        return "zoom req %.3f res %s | lens %s focal %s | %s | physCrop %s | rawCrop %s | crop %s".format(java.util.Locale.US,
+        val mode = sensorMode(result)
+        return "mode $mode zoom req %.3f res %s | lens %s focal %s | %s | physCrop %s | rawCrop %s | crop %s".format(java.util.Locale.US,
             zoom, ratio, active, focal, opt, physCrop?.flattenToString(), rawCrop?.flattenToString(),
             result.get(CaptureResult.SCALER_CROP_REGION)?.flattenToString())
     }
