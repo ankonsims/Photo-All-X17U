@@ -82,14 +82,17 @@ object Settings {
     const val HIGHLIGHT = "app.highlight"
     const val FLICKER = "app.flicker"
     // X17U: what the 17 Ultra's control ring does; the phone turned over by itself; what a swipe changes
-    const val RING_MODE = "app.ringmode"   // 0 focal-length stops, 1 exposure (1/3 EV a step), 2 continuous zoom
+    const val RING_MODE = "app.ringmode"   // an index in [ringFunctions]: 0 focal-length stops, 1 exposure (1/3 EV a step), 2 continuous zoom …
+    val ringFunctions = listOf("切换焦段", "曝光补偿", "连续变焦", "切换预设", "手动对焦", "快门速度", "ISO", "白平衡", "关")
+    /** The same jobs as the grip's list has them. */
+    val ringAsGrip = listOf(1, 0, 3, 2, 4, 5, 6, 7, 8)
     const val RING_STEP = "app.ringstep"   // degrees of the ring for one step (stops and EV)
     const val GRIP_DIAL = "app.gripdial"   // the photography grip's dial: an index in [gripFunctions]
     const val GRIP_LEVER = "app.griplever" // its zoom lever: the same list
     const val GRIP_VIDEO = "app.gripvideo" // its video key: an index in [gripButton]
     const val GRIP_DIRECT = "app.gripusb"  // read it over USB: the dial and the video key need it
     val gripFunctions = listOf("曝光补偿", "切换焦段", "切换预设", "连续变焦", "手动对焦", "快门速度", "ISO", "白平衡", "关")
-    val gripButton = listOf("换拨轮的功能", "切换前后镜头", "曝光补偿归零", "下一个预设", "自动 / 手动曝光", "拍照", "关")
+    val gripButton = listOf("换拨轮的功能", "切换前后镜头", "曝光补偿归零", "下一个预设", "自动 / 手动曝光", "拍照", "换镜头环的功能", "换变焦杆的功能", "关")
     const val GRIP_DIAL_REVERSED = "app.gripdialrev"
     const val GRIP_SHOW = "app.gripshow"   // say each grip event on the screen (for finding out what a grip sends)
     const val AUTO_ROTATE = "app.autorotate"
@@ -187,8 +190,8 @@ object Settings {
             Setting.Choice(METERING, "测光模式", "相机", listOf("手机智能测光", "中央重点", "点测光（跟随点按）"), 0),
             Setting.Toggle(HIGHLIGHT, "高光保护", "", false),
             Setting.Choice(FLICKER, "防频闪", "相机", listOf("50 Hz", "60 Hz", "关"), 0),
-            Setting.Choice(RING_MODE, "控制环（镜头环）功能", "相机", listOf("切换焦段", "曝光补偿（每格 1/3 档）", "连续变焦"), 0),
-            Setting.Slider(RING_STEP, "控制环每格转动角度（切换焦段与曝光补偿）", "相机", 6f, 40f, 15f, integer = true, format = "%.0f°"),
+            Setting.Choice(RING_MODE, "控制环（镜头环）功能", "相机", ringFunctions, 0),
+            Setting.Slider(RING_STEP, "控制环每格转动角度（连续变焦除外）", "相机", 6f, 40f, 15f, integer = true, format = "%.0f°"),
             Setting.Choice(GRIP_DIAL, "摄影手柄 · 拨轮", "相机", gripFunctions, 0),
             Setting.Choice(GRIP_LEVER, "摄影手柄 · 变焦杆（短拨一格，按住连续）", "相机", gripFunctions, 1),
             Setting.Choice(GRIP_VIDEO, "摄影手柄 · 录像键", "相机", gripButton, 0),

@@ -4616,7 +4616,8 @@ class CameraActivity : ComponentActivity() {
     private fun onRingTurn(factor: Float) {
         if (front || pickerOpen || isFinishing) return
         val mode = store[Settings.RING_MODE].toInt()
-        if (mode == 0 || mode == 1) {
+        if (mode == 8) return
+        if (mode != 2) {
             // ~16 counts a degree; the factor is 2^(counts / countsPerDoubling)
             val counts = (Math.log(factor.toDouble()) / Math.log(2.0)).toFloat() * X17u.countsPerDoubling
             // turned back: what was left of the other way does not hold the first step up
@@ -4628,7 +4629,7 @@ class CameraActivity : ComponentActivity() {
                 val dir = if (ringAcc > 0) 1 else -1
                 ringAcc -= dir * step
                 if (now < ringHoldUntil) continue // a camera switch in progress: steps past it are dropped
-                if (mode == 0) stepFocal(dir) else { changeEv(dir); haptics.play(Haptics.Event.TICK) }
+                gripTurn(Settings.ringAsGrip[mode.coerceIn(0, 8)], dir)
             }
             return
         }
@@ -4711,12 +4712,9 @@ class CameraActivity : ComponentActivity() {
 
         override fun video() {
             when (store[Settings.GRIP_VIDEO].toInt()) {
-                0 -> { // the dial's next job, "off" left out
-                    val next = (store[Settings.GRIP_DIAL].toInt() + 1) % (Settings.gripFunctions.size - 1)
-                    store[Settings.GRIP_DIAL] = next.toFloat()
-                    haptics.play(Haptics.Event.SEGMENT)
-                    status.text = "拨轮：${Settings.gripFunctions[next]}"
-                }
+                0 -> nextJob(Settings.GRIP_DIAL, "拨轮", Settings.gripFunctions)
+                6 -> nextJob(Settings.RING_MODE, "镜头环", Settings.ringFunctions)
+                7 -> nextJob(Settings.GRIP_LEVER, "变焦杆", Settings.gripFunctions)
                 1 -> flipFacing()
                 2 -> changeEv(-(evStops * 3).roundToInt())
                 3 -> stepPreset(1)
@@ -4728,18 +4726,58 @@ class CameraActivity : ComponentActivity() {
         override fun seen(text: String) { if (store.flag(Settings.GRIP_SHOW)) status.text = "手柄：$text" }
     }
 
+    /** The next job of a control (its last, "off", left out), said large: which control, which job, what comes next. */
+    private fun nextJob(key: String, control: String, jobs: List<String>) {
+        val n = jobs.size - 1
+        val next = (store[key].toInt() + 1) % n
+        store[key] = next.toFloat()
+        haptics.play(Haptics.Event.SEGMENT)
+        hint("$control：${jobs[next]}", "${next + 1}/$n · 再按：${jobs[(next + 1) % n]}", 1800)
+    }
+
+    // What a control just did, over the middle of the viewfinder for a moment: the hands are on the
+    // grip or the ring, the status line is not looked at.
+    private var hintView: android.widget.TextView? = null
+    private val hideHint = Runnable { hintView?.animate()?.alpha(0f)?.setDuration(220)?.start() }
+    private fun hint(text: String, small: String? = null, ms: Long = 900) {
+        status.text = text
+        val v = hintView ?: android.widget.TextView(this).also { t ->
+            t.setTextColor(0xfff2f0ea.toInt())
+            t.gravity = Gravity.CENTER
+            t.setPadding(dp(18), dp(10), dp(18), dp(10))
+            t.background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(0xb3101010.toInt()) }
+            t.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            viewfinderFrame.addView(t, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            hintView = t
+        }
+        v.text = android.text.SpannableStringBuilder(text).apply {
+            setSpan(android.text.style.AbsoluteSizeSpan(20, true), 0, length, 0)
+            if (small != null) {
+                val at = length
+                append("\n").append(small)
+                setSpan(android.text.style.AbsoluteSizeSpan(12, true), at, length, 0)
+                setSpan(android.text.style.ForegroundColorSpan(0xffb9b6ae.toInt()), at, length, 0)
+            }
+        }
+        v.bringToFront()
+        v.animate().cancel()
+        v.alpha = 1f
+        main.removeCallbacks(hideHint)
+        main.postDelayed(hideHint, ms)
+    }
+
     /** One step of the grip's dial or lever at the job chosen for it ([Settings.gripFunctions]). */
     private fun gripTurn(function: Int, dir: Int) {
         if (isFinishing || pickerOpen) return
         when (function) {
-            0 -> if (store.flag(Settings.MANUAL)) status.text = "手动曝光时曝光补偿不起作用" else {
-                changeEv(dir); status.text = "曝光 %+.1f EV".format(Locale.US, evStops)
+            0 -> if (store.flag(Settings.MANUAL)) hint("手动曝光中，曝光补偿不起作用") else {
+                changeEv(dir); hint("曝光 %+.1f EV".format(Locale.US, evStops))
             }
-            1 -> stepFocal(dir)
-            2 -> stepPreset(dir)
+            1 -> { stepFocal(dir); hint(status.text.toString()) }
+            2 -> if (stepPreset(dir)) hint(Presets.swipeable(this).firstOrNull { it.created == lastPresetCreated }?.name ?: "预设", status.text.toString().substringAfter("（", "").removeSuffix("）"))
             3 -> { runZoom(if (dir > 0) 1.06f else 1f / 1.06f); main.removeCallbacks(ringIdle); main.postDelayed(ringIdle, 700) }
             4 -> {
-                if (minFocusDiopters() <= 0f) { status.text = "这颗镜头不能手动对焦"; return }
+                if (minFocusDiopters() <= 0f) { hint("这颗镜头不能手动对焦"); return }
                 // from where autofocus has it, so nothing jumps when it begins
                 if (focusMode() != 2) {
                     exposure?.lensFocus?.let { store[Settings.FOCUS_DISTANCE] = (it / minFocusDiopters()).coerceIn(0f, 1f) }
@@ -4749,20 +4787,20 @@ class CameraActivity : ComponentActivity() {
                 val at = store[Settings.FOCUS_DISTANCE]
                 store[Settings.FOCUS_DISTANCE] = (at + dir * (0.004f + 0.05f * at)).coerceIn(0f, 1f)
                 haptics.play(Haptics.Event.TICK)
-                status.text = "手动对焦 ${focusLabel()}"
+                hint("手动对焦 ${focusLabel()}")
             }
             5, 6 -> {
                 enterManual()
                 manualKey = if (function == 5) Settings.SHUTTER else Settings.ISO
                 // the dial up is brighter: a slower shutter, a higher ISO
                 stepManual(dir)
-                status.text = if (function == 5) "快门 ${Settings.shutterLabel(store[Settings.SHUTTER])}" else "ISO ${Settings.iso(store[Settings.ISO])}"
+                hint(if (function == 5) "快门 ${Settings.shutterLabel(store[Settings.SHUTTER])}" else "ISO ${Settings.iso(store[Settings.ISO])}", "手动曝光")
             }
             7 -> {
                 val n = Settings.whiteBalances.size
                 store[Settings.WHITE_BALANCE] = (((store[Settings.WHITE_BALANCE].toInt() + dir) % n + n) % n).toFloat()
                 haptics.play(Haptics.Event.TICK)
-                status.text = "白平衡：${Settings.whiteBalances[store[Settings.WHITE_BALANCE].toInt()]}"
+                hint("白平衡：${Settings.whiteBalances[store[Settings.WHITE_BALANCE].toInt()]}")
             }
         }
     }

@@ -134,9 +134,12 @@ class UsbGrip(private val context: Context, private val on: (Event) -> Unit, pri
         /** P1G (17 Ultra's grip with the dial) and the others HyperOS has key layouts for. */
         private val PRODUCTS = setOf(0x50ed, 0x5083, 0x50b2, 0x50b7, 0x50f1)
         private const val WHEEL = 0x00010038
-        /** HID usages as the P1G sends them (its scan codes in the kernel's log). */
+        /**
+         * HID usages as the P1G sends them: half press and shutter on the Camera Control page (0x90), each a
+         * 16-bit value that is not zero while held; lever and video key on the Consumer page.
+         */
         private val KEYS = mapOf(
-            0x00090020 to KeyEvent.KEYCODE_FOCUS, 0x00090021 to KeyEvent.KEYCODE_CAMERA,
+            0x00900020 to KeyEvent.KEYCODE_FOCUS, 0x00900021 to KeyEvent.KEYCODE_CAMERA,
             0x000c022d to KeyEvent.KEYCODE_ZOOM_IN, 0x000c022e to KeyEvent.KEYCODE_ZOOM_OUT,
             0x000c0289 to KeyEvent.KEYCODE_MACRO_1,
         )

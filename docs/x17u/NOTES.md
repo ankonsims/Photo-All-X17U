@@ -41,7 +41,11 @@
 
 取中间 1/4（4080×3072）就是 8.6 倍，约 200 mm，一个 RAW 像素对应传感器上一个像素。相机 4 的 `CONTROL_ZOOM_RATIO` 以 3.2x 为 1，取景时要除以 3.2。做法来自 rawr 的 17 Ultra 分支；那边还有 16320×12288 的 2 亿像素输出（会话模式 0x9004），相当于再裁一倍，X17U 没有做。
 
-全尺寸模式的 ISO 到顶比四合一早：主摄 3188、长焦 1280、前置 398。测光要的 ISO 超过它的两倍时，X17U 改拍四合一 RAW 再裁，暗处噪声更小。
+全尺寸模式的 ISO 到顶比四合一早：主摄 3188、长焦 1280（基准 20 乘 64 倍模拟增益）、前置 398。再往上只是数字放大，X17U 超过一定 ISO 就改拍四合一 RAW 再裁：主摄 6400、前置 800、长焦 8000（有六张合成；单张是 2560）。
+
+**拍完要把传感器切回取景模式。** 全尺寸照片拍完，传感器会停在全尺寸模式，取景也在这个模式下跑：长焦的自动对焦读数不准，实测把 0.22 屈光度的目标对到 0.36，还报告已对焦，从第二张起全部失焦。X17U 记下拍照前取景用的 `current_mode`，拍完在连续请求上要求它，直到结果里读回为止（约 0.3 秒）。拍全尺寸那一帧时把镜头固定在取景对好的位置。
+
+**200 mm 连拍六张合成。** 长焦的小像素面积只有四合一的 1/4，同一 ISO 下噪声方差是四倍（两张静止画面实测绿色 4.13 倍），而结果里的 NoiseProfile 仍是四合一的。不改这个值，引擎会把多出来的噪声当成画面在动，几乎不叠加。X17U 把 DNG 的 NoiseProfile 乘 4.1。连拍约 0.9 秒。
 
 ## 14 bit
 
@@ -63,17 +67,25 @@ HyperOS 的 `DngCreator` 只接受像素阵列尺寸，写出来的是分块（t
 
 切换焦段和曝光补偿把转动累计成格，默认 15° 一格，反向转时清掉剩余的累计。焦段跨到另一个相机编号时，0.7 秒内多转的格数丢弃，等新相机打开。
 
-## 摄影手柄（按系统代码写的，还没有用实物验证）
+## 摄影手柄
 
-以下来自 HyperOS OS4.0.7.0 的系统文件，读代码得到：
+17 Ultra 带拨轮的手柄（P1G，2717:50ed）实测，HyperOS OS4.0.7.0：
 
-- 手柄在系统里是普通输入设备，`/system_ext/usr/keylayout/` 下有厂商号 2717、产品号 5083 / 50b2 / 50b7 / 50f1 的键表：扫描码 212 → `CAMERA`（快门），528 → `FOCUS`（半按），418 / 419 → `ZOOM_IN` / `ZOOM_OUT`（变焦杆），232 → `MACRO_1`（录像键）。5074 是另一种键表。
-- 键事件照常发给前台 App，只有 `MACRO_1` 例外：`PhoneWindowManagerStubImpl.skipInterceptMacroEvent` 只对 `com.android.camera` 放行，别的 App 收不到。
-- 拨轮是滚动事件：小米相机在 `onGenericMotionEvent` 里读 `ACTION_SCROLL` 的 `AXIS_SCROLL`。
-- 长按快门会被 `CameraKeyRule` 拿去启动小米相机（系统设置 `long_press_camera_key`），前台是小米相机时除外。
-- 专业版手柄插 Type-C，手机当 USB 主机；轻薄版走蓝牙。
+- 作为输入设备，它有两个节点：`Xiaomi P1G`（按键）和 `Xiaomi P1G Mouse`（拨轮）。键表 `Vendor_2717_Product_50ed.kl`：半按 528 → `FOCUS`，快门 212 → `CAMERA`，变焦杆 418 / 419 → `ZOOM_IN` / `ZOOM_OUT`，录像键 232 → `MACRO_1`。
+- 普通 App 能收到半按、快门、变焦杆。录像键被 `PhoneWindowManagerStubImpl.skipInterceptMacroEvent` 挡下，只给 `com.android.camera`。
+- 拨轮是 `AXIS_SCROLL`，`libmiinputflinger.so` 的 `changeMotionEventPolicyFlagsForPhotoHandleLocked` 对照前台包名，不在名单里就丢掉；名单写死为小米相机和小米相册。别的 App 每格只收到一个没有方向的未知键（扫描码 240）。
+- 长按快门会被 `CameraKeyRule` 拿去启动小米相机（系统设置 `long_press_camera_key`）。
 
-X17U 的处理在 `camera/Grip.kt`：快门拍照，半按在画面中央对焦并锁住、松开恢复，变焦杆短拨换焦段、按住连续变焦，拨轮默认调曝光（可改成换焦段、换预设）。收到的每个外接设备事件都记在 `Android/data/<包名>/files/grip-log.txt`，插着手柄没法用线调试时，事后读它。
+所以 X17U 用 Android 的 `UsbManager` 直接读它（`camera/UsbGrip.kt`）：它只有一个 HID 接口，不是 boot 设备，系统允许第三方申请权限后打开。插上时请求一次权限，占用接口后按报告描述符解析：
+
+| 用途 | HID usage |
+|---|---|
+| 半按 / 快门 | 0x0090:0x20 / 0x0090:0x21（Camera Control 页，16 位值，非零为按下） |
+| 变焦杆 | 0x000C:0x22D / 0x22E |
+| 录像键 | 0x000C:0x289 |
+| 拨轮 | 0x0001:0x38，相对值，每格 ±1 |
+
+离开相机界面就释放接口，内核驱动会重新接管。拨轮、变焦杆、镜头环可以各选一种功能：曝光补偿、切换焦段、切换预设、连续变焦、手动对焦、快门速度、ISO、白平衡；录像键可以用来切换它们的功能。所有事件记在 `Android/data/<包名>/files/grip-log.txt`。
 
 ## 调试广播
 
