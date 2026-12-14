@@ -3029,6 +3029,7 @@ class CameraActivity : ComponentActivity() {
     // ----- settings ---------------------------------------------------------
 
     private fun onSettingChanged(key: String) {
+        if (key == Settings.GRIP_DIRECT) grip?.direct = store.flag(key)
         applyFinderTone()
         updateLabels()
         sheetRefresh?.invoke(key)
@@ -4692,20 +4693,78 @@ class CameraActivity : ComponentActivity() {
             }
         }
 
-        override fun zoomStep(dir: Int) = if (pickerOpen) Unit else stepFocal(dir)
-        override fun zoomRun(factor: Float) { if (!pickerOpen && !isFinishing) runZoom(factor) }
-        override fun zoomEnd() { main.removeCallbacks(ringIdle); endZoomBar() }
+        override fun lever(dir: Int) = gripTurn(store[Settings.GRIP_LEVER].toInt(), dir)
 
-        override fun dial(dir: Int) {
-            val d = if (store.flag(Settings.GRIP_DIAL_REVERSED)) -dir else dir
-            when (store[Settings.GRIP_DIAL].toInt()) {
-                0 -> changeEv(d)
-                1 -> if (!pickerOpen) stepFocal(d)
-                2 -> stepPreset(d)
+        override fun leverRun(dir: Int, tick: Int) {
+            when (val f = store[Settings.GRIP_LEVER].toInt()) {
+                1, 3 -> if (!pickerOpen && !isFinishing) runZoom(if (dir > 0) GRIP_RUN else 1f / GRIP_RUN) // focal lengths: held, the zoom runs
+                else -> if (tick % 5 == 0) gripTurn(f, dir)
+            }
+        }
+
+        override fun leverEnd() {
+            if (store[Settings.GRIP_LEVER].toInt().let { it == 1 || it == 3 }) { main.removeCallbacks(ringIdle); endZoomBar() }
+        }
+
+        override fun dial(dir: Int) =
+            gripTurn(store[Settings.GRIP_DIAL].toInt(), if (store.flag(Settings.GRIP_DIAL_REVERSED)) -dir else dir)
+
+        override fun video() {
+            when (store[Settings.GRIP_VIDEO].toInt()) {
+                0 -> { // the dial's next job, "off" left out
+                    val next = (store[Settings.GRIP_DIAL].toInt() + 1) % (Settings.gripFunctions.size - 1)
+                    store[Settings.GRIP_DIAL] = next.toFloat()
+                    haptics.play(Haptics.Event.SEGMENT)
+                    status.text = "拨轮：${Settings.gripFunctions[next]}"
+                }
+                1 -> flipFacing()
+                2 -> changeEv(-(evStops * 3).roundToInt())
+                3 -> stepPreset(1)
+                4 -> toggleManual()
+                5 -> shutter()
             }
         }
 
         override fun seen(text: String) { if (store.flag(Settings.GRIP_SHOW)) status.text = "手柄：$text" }
+    }
+
+    /** One step of the grip's dial or lever at the job chosen for it ([Settings.gripFunctions]). */
+    private fun gripTurn(function: Int, dir: Int) {
+        if (isFinishing || pickerOpen) return
+        when (function) {
+            0 -> if (store.flag(Settings.MANUAL)) status.text = "手动曝光时曝光补偿不起作用" else {
+                changeEv(dir); status.text = "曝光 %+.1f EV".format(Locale.US, evStops)
+            }
+            1 -> stepFocal(dir)
+            2 -> stepPreset(dir)
+            3 -> { runZoom(if (dir > 0) 1.06f else 1f / 1.06f); main.removeCallbacks(ringIdle); main.postDelayed(ringIdle, 700) }
+            4 -> {
+                if (minFocusDiopters() <= 0f) { status.text = "这颗镜头不能手动对焦"; return }
+                // from where autofocus has it, so nothing jumps when it begins
+                if (focusMode() != 2) {
+                    exposure?.lensFocus?.let { store[Settings.FOCUS_DISTANCE] = (it / minFocusDiopters()).coerceIn(0f, 1f) }
+                    store[Settings.FOCUS] = 2f
+                }
+                // finer far away, where a little of the lens is a lot of distance
+                val at = store[Settings.FOCUS_DISTANCE]
+                store[Settings.FOCUS_DISTANCE] = (at + dir * (0.004f + 0.05f * at)).coerceIn(0f, 1f)
+                haptics.play(Haptics.Event.TICK)
+                status.text = "手动对焦 ${focusLabel()}"
+            }
+            5, 6 -> {
+                enterManual()
+                manualKey = if (function == 5) Settings.SHUTTER else Settings.ISO
+                // the dial up is brighter: a slower shutter, a higher ISO
+                stepManual(dir)
+                status.text = if (function == 5) "快门 ${Settings.shutterLabel(store[Settings.SHUTTER])}" else "ISO ${Settings.iso(store[Settings.ISO])}"
+            }
+            7 -> {
+                val n = Settings.whiteBalances.size
+                store[Settings.WHITE_BALANCE] = (((store[Settings.WHITE_BALANCE].toInt() + dir) % n + n) % n).toFloat()
+                haptics.play(Haptics.Event.TICK)
+                status.text = "白平衡：${Settings.whiteBalances[store[Settings.WHITE_BALANCE].toInt()]}"
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
@@ -4715,7 +4774,7 @@ class CameraActivity : ComponentActivity() {
         grip?.scroll(event) == true || super.dispatchGenericMotionEvent(event)
 
     private fun startX17u() {
-        grip = Grip(this, gripActions).also { it.start() }
+        grip = Grip(this, gripActions).also { it.direct = store.flag(Settings.GRIP_DIRECT); it.start() }
         ring = X17u.Ring(this) { onRingTurn(it) }.takeIf { it.start() }
         debugReceiver = X17u.Debug(this) { i -> main.post { onDebug(i) } }.also { it.register() }
     }
@@ -4743,6 +4802,14 @@ class CameraActivity : ComponentActivity() {
         if (i.hasExtra("key")) i.getIntExtra("act", 0).let { act -> // 2: a short press
             for (one in if (act == 2) listOf(0, 1) else listOf(act)) dispatchKeyEvent(android.view.KeyEvent(one, i.getIntExtra("key", 0)))
         }
+        // a HID report descriptor and reports, in hex: what the grip's reader makes of them
+        i.getStringExtra("hid")?.let { hex ->
+            fun bytes(h: String) = h.filter { it.isLetterOrDigit() }.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            val d = bytes(hex); val f = HidReport.parse(d, d.size); val r = HidReport(f)
+            android.util.Log.i(X17u.TAG, "hid ${f.size} fields: " + i.getStringExtra("rep").orEmpty().split(',').joinToString(" | ") { x ->
+                val b = bytes(x); r.read(b, b.size).joinToString { "%08x=%d".format(it.first, it.second) } })
+        }
+        if (i.hasExtra("gripdo")) gripTurn(i.getIntExtra("gripdo", 0), i.getIntExtra("dir", 1))
         if (i.hasExtra("dial")) {
             val props = arrayOf(android.view.MotionEvent.PointerProperties().apply { id = 0 })
             val coords = arrayOf(android.view.MotionEvent.PointerCoords().apply { setAxisValue(android.view.MotionEvent.AXIS_SCROLL, i.getFloatExtra("dial", 1f)) })
@@ -7875,6 +7942,8 @@ class CameraActivity : ComponentActivity() {
     companion object {
         /** Zoomed this far on the main camera, a telephoto's reach: the shot goes to JPEG (see settleZoomLens). */
         private const val TELE_FROM = 1.8f
+        /** The grip's lever held: the zoom a frame (33 ms), about a doubling a second. */
+        private const val GRIP_RUN = 1.022f
         private const val TURN_OUT = 150L // the controls draw back
         private const val TURN_IN = 320L  // the new controls come in
         private const val CURTAIN_SHUT = 0L  // the blackout is instant

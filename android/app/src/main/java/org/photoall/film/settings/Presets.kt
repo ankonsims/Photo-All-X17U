@@ -28,7 +28,7 @@ object Presets {
         Settings.FOCUS, Settings.FOCUS_DISTANCE,
         // X17U: what the ring, the grip and the screen do is the phone's, not a look's
         Settings.RING_MODE, Settings.RING_STEP, Settings.AUTO_ROTATE, Settings.SWIPE_PRESETS,
-        Settings.GRIP_DIAL, Settings.GRIP_DIAL_REVERSED, Settings.GRIP_SHOW,
+        Settings.GRIP_DIAL, Settings.GRIP_DIAL_REVERSED, Settings.GRIP_SHOW, Settings.GRIP_LEVER, Settings.GRIP_VIDEO, Settings.GRIP_DIRECT,
     )
 
     /** The parts a preset may hold, in the order they are offered. */

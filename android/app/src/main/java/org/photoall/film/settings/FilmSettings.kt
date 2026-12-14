@@ -84,7 +84,12 @@ object Settings {
     // X17U: what the 17 Ultra's control ring does; the phone turned over by itself; what a swipe changes
     const val RING_MODE = "app.ringmode"   // 0 focal-length stops, 1 exposure (1/3 EV a step), 2 continuous zoom
     const val RING_STEP = "app.ringstep"   // degrees of the ring for one step (stops and EV)
-    const val GRIP_DIAL = "app.gripdial"   // the photography grip's dial: 0 exposure, 1 focal-length stops, 2 presets, 3 off
+    const val GRIP_DIAL = "app.gripdial"   // the photography grip's dial: an index in [gripFunctions]
+    const val GRIP_LEVER = "app.griplever" // its zoom lever: the same list
+    const val GRIP_VIDEO = "app.gripvideo" // its video key: an index in [gripButton]
+    const val GRIP_DIRECT = "app.gripusb"  // read it over USB: the dial and the video key need it
+    val gripFunctions = listOf("曝光补偿", "切换焦段", "切换预设", "连续变焦", "手动对焦", "快门速度", "ISO", "白平衡", "关")
+    val gripButton = listOf("换拨轮的功能", "切换前后镜头", "曝光补偿归零", "下一个预设", "自动 / 手动曝光", "拍照", "关")
     const val GRIP_DIAL_REVERSED = "app.gripdialrev"
     const val GRIP_SHOW = "app.gripshow"   // say each grip event on the screen (for finding out what a grip sends)
     const val AUTO_ROTATE = "app.autorotate"
@@ -184,9 +189,12 @@ object Settings {
             Setting.Choice(FLICKER, "防频闪", "相机", listOf("50 Hz", "60 Hz", "关"), 0),
             Setting.Choice(RING_MODE, "控制环（镜头环）功能", "相机", listOf("切换焦段", "曝光补偿（每格 1/3 档）", "连续变焦"), 0),
             Setting.Slider(RING_STEP, "控制环每格转动角度（切换焦段与曝光补偿）", "相机", 6f, 40f, 15f, integer = true, format = "%.0f°"),
-            Setting.Choice(GRIP_DIAL, "摄影手柄拨轮功能", "相机", listOf("曝光补偿（每格 1/3 档）", "切换焦段", "切换预设", "关"), 0),
-            Setting.Toggle(GRIP_DIAL_REVERSED, "摄影手柄拨轮反向", "相机", false),
-            Setting.Toggle(GRIP_SHOW, "摄影手柄按键提示（屏幕上显示收到的键值，调试用）", "相机", false),
+            Setting.Choice(GRIP_DIAL, "摄影手柄 · 拨轮", "相机", gripFunctions, 0),
+            Setting.Choice(GRIP_LEVER, "摄影手柄 · 变焦杆（短拨一格，按住连续）", "相机", gripFunctions, 1),
+            Setting.Choice(GRIP_VIDEO, "摄影手柄 · 录像键", "相机", gripButton, 0),
+            Setting.Toggle(GRIP_DIRECT, "摄影手柄直连（拨轮和录像键需要，插上手柄时会请求 USB 权限）", "相机", true),
+            Setting.Toggle(GRIP_DIAL_REVERSED, "摄影手柄 · 拨轮反向", "相机", false),
+            Setting.Toggle(GRIP_SHOW, "摄影手柄 · 按键提示（调试用）", "相机", false),
             Setting.Toggle(AUTO_ROTATE, "自动横竖屏（转动手机停稳即切换，不用点）", "相机", true),
             Setting.Toggle(SWIPE_PRESETS, "左右滑动胶卷卡片 / 横屏滚轮：切换预设（关闭则切换胶片、相纸、LUT）", "相机", true),
             Setting.Toggle(FILM_ISO, "按胶片 ISO 曝光", "", false),

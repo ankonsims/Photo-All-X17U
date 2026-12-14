@@ -18,27 +18,27 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Xiaomi's photography grip (and any Bluetooth or USB remote that speaks the same keys), read as the
- * ordinary input device it is. Found in HyperOS OS4.0.7.0 (2026-12-14), not yet tried with a grip:
+ * Xiaomi's photography grip (and any Bluetooth or USB remote that speaks the same keys). Tried with the
+ * 17 Ultra's grip with the dial (P1G, 2717:50ed) on HyperOS OS4.0.7.0, 2026-12-14:
  *
- * - Its key layouts (system_ext/usr/keylayout/Vendor_2717_Product_5083 / 50b2 / 50b7 / 50f1.kl) name
- *   the keys CAMERA (shutter), FOCUS (half press), ZOOM_IN, ZOOM_OUT and MACRO_1 (video). The system
- *   passes them to the app in front, except MACRO_1: its policy drops that one for every app but
- *   com.android.camera.
- * - The dial is a scroll: ACTION_SCROLL with AXIS_SCROLL, as Xiaomi's own camera reads it.
+ * - As an input device it gives any app the half press (FOCUS), the shutter (CAMERA) and the lever
+ *   (ZOOM_IN, ZOOM_OUT). The dial and the video key the system keeps for Xiaomi's own camera.
+ * - Read over USB ([UsbGrip], the user's permission asked once a plug-in) it gives everything.
  *
- * Every event of an outside device is also written to grip-log.txt in the app's files folder: the grip
- * takes the USB port, so what it sends is read back from there afterwards.
+ * Every event is also written to grip-log.txt in the app's files folder: the grip takes the USB port,
+ * so what it sends is read back from there afterwards.
  */
 class Grip(private val context: Context, private val on: Actions) {
     interface Actions {
         fun shutter()
         fun halfPress(down: Boolean)
-        /** A short push of the zoom lever: the next focal length ([dir] 1 longer). */
-        fun zoomStep(dir: Int)
-        /** The lever held: the zoom runs by [factor] a frame, until [zoomEnd]. */
-        fun zoomRun(factor: Float)
-        fun zoomEnd()
+        /** A short push of the lever ([dir] 1 towards tele). */
+        fun lever(dir: Int)
+        /** The lever held: called every 33 ms ([tick] 0, 1, …) until [leverEnd]. */
+        fun leverRun(dir: Int, tick: Int)
+        fun leverEnd()
+        /** The video key. */
+        fun video()
         /** One detent of the dial. */
         fun dial(dir: Int)
         /** What came in, in words (for the on-screen hint). */
@@ -52,12 +52,27 @@ class Grip(private val context: Context, private val on: Actions) {
     private var zoomDir = 0
     private var running = false
     private var dialLeft = 0f
+    private var tick = 0
+    private val usb = UsbGrip(context, { e ->
+        when (e) {
+            is UsbGrip.Event.Key -> {
+                write("直连 ${KEYS[e.code] ?: e.code} ${if (e.down) "按下" else "松开"}")
+                if (e.down) on.seen(KEYS[e.code] ?: "${e.code}")
+                press(e.code, e.down)
+            }
+            is UsbGrip.Event.Dial -> { write("直连 拨轮 ${e.steps}"); on.seen("拨轮 %+d".format(e.steps)); turn(e.steps.toFloat()) }
+        }
+    }, { write("USB $it") })
+    /** Reads the grip over USB as well (the dial, the video key); off: only what the system passes on. */
+    var direct = true
+        set(value) { if (field != value) { field = value; if (started) { if (value) usb.start() else usb.stop() } } }
+    private var started = false
 
     private val run = object : Runnable {
         override fun run() {
             if (zoomDir == 0) return
             running = true
-            on.zoomRun(if (zoomDir > 0) RUN_FACTOR else 1f / RUN_FACTOR)
+            on.leverRun(zoomDir, tick++)
             main.postDelayed(this, 33)
         }
     }
@@ -84,9 +99,13 @@ class Grip(private val context: Context, private val on: Actions) {
             else @Suppress("UnspecifiedRegisterReceiverFlag") context.registerReceiver(state, filter)
         }
         inputs?.inputDeviceIds?.forEach { describe(it, "已在") }
+        started = true
+        if (direct) usb.start()
     }
 
     fun stop() {
+        if (started && direct) usb.stop()
+        started = false
         inputs?.unregisterInputDeviceListener(devices)
         runCatching { context.unregisterReceiver(state) }
         release()
@@ -94,8 +113,9 @@ class Grip(private val context: Context, private val on: Actions) {
 
     private fun release() {
         main.removeCallbacks(run)
-        if (running) on.zoomEnd()
+        if (running) on.leverEnd()
         running = false
+        tick = 0
         zoomDir = 0
     }
 
@@ -119,25 +139,30 @@ class Grip(private val context: Context, private val on: Actions) {
                 (d?.let { " ← 「${it.name}」%04x:%04x".format(Locale.US, it.vendorId, it.productId) } ?: ""))
             if (e.repeatCount == 0 && e.action == KeyEvent.ACTION_DOWN) on.seen("${KEYS[e.keyCode] ?: KeyEvent.keyCodeToString(e.keyCode)}（扫描码 ${e.scanCode}）")
         }
-        val down = e.action == KeyEvent.ACTION_DOWN
-        when (e.keyCode) {
-            KeyEvent.KEYCODE_CAMERA -> if (down && e.repeatCount == 0) on.shutter()
-            KeyEvent.KEYCODE_FOCUS -> if (e.repeatCount == 0) on.halfPress(down)
+        if (e.keyCode !in KEYS) return false
+        if (e.repeatCount == 0) press(e.keyCode, e.action == KeyEvent.ACTION_DOWN, e.isCanceled)
+        return true
+    }
+
+    /** A key of the grip, from the system or over USB. */
+    private fun press(code: Int, down: Boolean, cancelled: Boolean = false) {
+        when (code) {
+            KeyEvent.KEYCODE_CAMERA -> if (down) on.shutter()
+            KeyEvent.KEYCODE_FOCUS -> on.halfPress(down)
+            KeyEvent.KEYCODE_MACRO_1 -> if (down) on.video()
             KeyEvent.KEYCODE_ZOOM_IN, KeyEvent.KEYCODE_ZOOM_OUT -> {
-                val dir = if (e.keyCode == KeyEvent.KEYCODE_ZOOM_IN) 1 else -1
-                if (down && e.repeatCount == 0) {
+                val dir = if (code == KeyEvent.KEYCODE_ZOOM_IN) 1 else -1
+                if (down) {
                     release()
                     zoomDir = dir
                     main.postDelayed(run, HOLD_MS)
-                } else if (!down && zoomDir == dir) {
+                } else if (zoomDir == dir) {
                     val held = running
                     release()
-                    if (!held && !e.isCanceled) on.zoomStep(dir)
+                    if (!held && !cancelled) on.lever(dir)
                 }
             }
-            else -> return false
         }
-        return true
     }
 
     /** The dial. The phone's own zoom ring (focus_ring_bridge) is read by its sensor, not here. */
@@ -152,14 +177,18 @@ class Grip(private val context: Context, private val on: Actions) {
         val turn = if (v != 0f) v else if (w != 0f) w else h
         if (turn == 0f) return false
         on.seen("拨轮 %+.1f".format(Locale.US, turn))
-        if (turn * dialLeft < 0f) dialLeft = 0f
-        dialLeft += turn
+        turn(turn)
+        return true
+    }
+
+    private fun turn(by: Float) {
+        if (by * dialLeft < 0f) dialLeft = 0f
+        dialLeft += by
         while (kotlin.math.abs(dialLeft) >= 0.99f) {
             val dir = if (dialLeft > 0) 1 else -1
             dialLeft -= dir
             on.dial(dir)
         }
-        return true
     }
 
     private fun write(line: String) {
@@ -177,7 +206,6 @@ class Grip(private val context: Context, private val on: Actions) {
         const val XIAOMI = 0x2717
         const val STATE_ACTION = "miui.intent.action.ACTION_HANDLE_STATE_CHANGED"
         private const val HOLD_MS = 380L
-        private const val RUN_FACTOR = 1.022f // about a doubling a second
         private val KEYS = mapOf(
             KeyEvent.KEYCODE_CAMERA to "快门", KeyEvent.KEYCODE_FOCUS to "半按对焦",
             KeyEvent.KEYCODE_ZOOM_IN to "变焦 +", KeyEvent.KEYCODE_ZOOM_OUT to "变焦 −",
