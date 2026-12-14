@@ -247,11 +247,9 @@ object X17u {
     /**
      * The telephoto's 50 MP pixels are a quarter of the binned ones, and four times as noisy at the same
      * ISO (4.13 in green from two still frames, 2026-12-14); the capture result still gives the binned
-     * noise. The merge took the rest for movement and hardly merged. (The main camera's agrees as it is.)
+     * noise. Without it the engine denoises far too little. (The main camera's agrees as it is.)
      */
     const val TELE_FULL_NOISE = 4.1
-    /** Frames taken for one 200 mm photo and merged by the engine: small pixels far from the light. 1: single. */
-    @Volatile var teleBurst = 6
     /** The still's sensor mode for the full-size RAW, by camera. */
     @Volatile var teleFullMode = 1
     @Volatile var teleRemosaic: Int? = null
@@ -268,10 +266,9 @@ object X17u {
     @Volatile var frontFull = true
     /**
      * Past this metered ISO a still keeps to the binned frame: twice where each full-size mode's
-     * gain ends (2026-12-14: main ISO 3188, telephoto 1280, front 398). The telephoto's merged burst
-     * beat one binned frame on small print up to about 8000, and was blotchy at 12000.
+     * gain ends (2026-12-14: main ISO 3188, telephoto 1280, front 398).
      */
-    fun fullMaxIso(cameraId: String): Int = when (cameraId) { TELE_ID -> if (teleBurst > 1) 8000 else 2560; FRONT_ID -> 800; else -> 6400 }
+    fun fullMaxIso(cameraId: String): Int = when (cameraId) { TELE_ID -> 2560; FRONT_ID -> 800; else -> 6400 }
 
     /** At 1x on the main camera, the still read in the sensor's 14-bit dual-gain mode ([DCG_MODE]). */
     @Volatile var dcg14 = true
@@ -807,7 +804,6 @@ object X17u {
             if (intent.hasExtra("frontfull")) frontFull = intent.getBooleanExtra("frontfull", true)
             if (intent.hasExtra("telemode")) teleFullMode = intent.getIntExtra("telemode", 1)
             if (intent.hasExtra("teleremo")) teleRemosaic = intent.getIntExtra("teleremo", -1).takeIf { it >= 0 }
-            if (intent.hasExtra("teleburst")) teleBurst = intent.getIntExtra("teleburst", 6).coerceIn(1, 8)
             if (intent.hasExtra("teledirect")) teleDirect = intent.getBooleanExtra("teledirect", true)
             if (intent.hasExtra("cam5")) hiddenBack = intent.getBooleanExtra("cam5", true)
             if (intent.hasExtra("fallback")) noTeleFallback = !intent.getBooleanExtra("fallback", false)

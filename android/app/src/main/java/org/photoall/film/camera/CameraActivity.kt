@@ -5593,6 +5593,8 @@ class CameraActivity : ComponentActivity() {
         // and opens after the reference frame's exposure, or after the long frame's.
         if (session.onDemand) session.stillStarted = { main.post { exposureStarted(frameMs(ring), last = true) } }
         else exposureStarted(frameMs(ring), last = long == null)
+        // X17U: said once a press, or a softer 200 mm photo looks like a fault
+        if (session.cameraId != X17u.FRONT_ID && session.tooDarkForFull) hint("光线较暗", "改用大像素拍，细节会少一些", 1400)
         session.shoot(frames, long, orientation, taken = { main.post { capturing = false; if (!shotClacked) clack() } }) { shot ->
             main.post { capturing = false; if (!shotClacked) clack() }
             if (shot == null) {
