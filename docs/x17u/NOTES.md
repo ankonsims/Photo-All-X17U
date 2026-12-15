@@ -75,7 +75,7 @@ HyperOS 的 `DngCreator` 只接受像素阵列尺寸，写出来的是分块（t
 - 普通 App 能收到半按、快门、变焦杆。录像键被 `PhoneWindowManagerStubImpl.skipInterceptMacroEvent` 挡下，只给 `com.android.camera`。
 - 拨轮是 `AXIS_SCROLL`，`libmiinputflinger.so` 的 `changeMotionEventPolicyFlagsForPhotoHandleLocked` 对照前台包名，不在名单里就丢掉；名单写死为小米相机和小米相册。别的 App 每格只收到一个没有方向的未知键（扫描码 240）。
 - 长按快门会被 `CameraKeyRule` 拿去启动小米相机（系统设置 `long_press_camera_key`，进入的模式取 `camera_grip_launch_camera_mode`）。它不看设备编号。
-- 小米相机能拿到录像键和拨轮，靠的是「手柄设备编号」：`MiInputPhotoHandleManager` 收到受保护广播 `miui.intent.action.ACTION_HANDLE_STATE_CHANGED`（插上、拔下各一次）时，按 vid/pid 找一次输入设备编号，交给 `PhoneWindowManagerStubImpl.mPhotoHandleEventDeviceIds`（放行录像键）和 `libmiinputflinger` 的 `mPhotoHandleDeviceIds`（放行拨轮）。之后不再更新。
+- 小米相机能拿到录像键，靠的是「手柄设备编号」：`MiInputPhotoHandleManager` 收到受保护广播 `miui.intent.action.ACTION_HANDLE_STATE_CHANGED`（插上、拔下各一次）时，按 vid/pid 找一次输入设备编号，交给 `PhoneWindowManagerStubImpl.mPhotoHandleEventDeviceIds`，`skipInterceptMacroEvent` 只放行来自这个编号、前台是小米相机的录像键。之后不再更新。
 
 所以 X17U 用 Android 的 `UsbManager` 直接读它（`camera/UsbGrip.kt`）：它只有一个 HID 接口，不是 boot 设备，系统允许第三方申请权限后打开。插上时请求一次权限，占用接口后按报告描述符解析：
 
@@ -86,7 +86,7 @@ HyperOS 的 `DngCreator` 只接受像素阵列尺寸，写出来的是分块（t
 | 录像键 | 0x000C:0x289 |
 | 拨轮 | 0x0001:0x38，相对值，每格 ±1 |
 
-离开相机界面就释放接口，内核驱动会重新接管。**副作用**：接管时输入设备被移除，交还后重新识别会换编号（2026-12-15：83 → 84），小米相机的录像键和拨轮随之失灵（拨轮退化成扫描码 240 的未知键），半按、快门、变焦杆正常；那条广播只有系统能发，App 侧补不了，重插手柄恢复。第三方直读 USB 要用户授权，`requestPermission` 的授权拔掉即失效，所以每次插上都会问；在清单里声明 `USB_DEVICE_ATTACHED` 和设备过滤后，系统框会有「默认使用」，可以只问一次（未做）。拨轮、变焦杆、镜头环可以各选一种功能：曝光补偿、切换焦段、切换预设、连续变焦、手动对焦、快门速度、ISO、白平衡；录像键可以用来切换它们的功能。所有事件记在 `Android/data/<包名>/files/grip-log.txt`。
+离开相机界面就释放接口，内核驱动会重新接管。**副作用**：接管时输入设备被移除，交还后重新识别会换编号（2026-12-15：83 → 84），小米相机的录像键随之失灵，半按、快门、变焦杆、拨轮正常（同日实测：X17U 交还后的设备 88 按录像键小米相机收不到，重插后的设备 89、90 都收到）；那条广播只有系统能发，App 侧补不了，重插手柄恢复。第三方直读 USB 要用户授权，`requestPermission` 的授权拔掉即失效，所以每次插上都会问；在清单里声明 `USB_DEVICE_ATTACHED` 和设备过滤后，系统框会有「默认使用」，可以只问一次（未做）。拨轮、变焦杆、镜头环可以各选一种功能：曝光补偿、切换焦段、切换预设、连续变焦、手动对焦、快门速度、ISO、白平衡；录像键可以用来切换它们的功能。所有事件记在 `Android/data/<包名>/files/grip-log.txt`。
 
 ## 调试广播
 
